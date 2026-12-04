@@ -110,6 +110,24 @@ function ModuleRegistry.mount(self: typeof(ModuleRegistry), Advance: any, gui: a
 		end
 		local category = gui.Categories and gui.Categories[def.category]
 		if not category then
+			local fallback_icons = {
+				Bed = "newvape/assets/new/worldicon.png",
+				Blatant = "newvape/assets/new/blatanticon.png",
+				Performance = "newvape/assets/new/inventoryicon.png",
+				Utility = "newvape/assets/new/utilityicon.png",
+			}
+			local ok_cat, newcat = pcall(function()
+				return gui:CreateCategory({
+					Name = def.category,
+					Icon = gui.Libraries.getcustomasset(fallback_icons[def.category] or "newvape/assets/new/utilityicon.png"),
+					Size = UDim2.fromOffset(13, 14),
+				})
+			end)
+			if ok_cat and newcat then
+				category = newcat
+			end
+		end
+		if not category then
 			Advance.notify.alert("Advance", ("category %q missing for module %q"):format(def.category, name))
 			continue
 		end
