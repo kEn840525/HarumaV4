@@ -1,26 +1,21 @@
 --!nocheck
 -- HarumaV4 loader
 -- order: core -> helpers -> manifest/modules -> registry -> gui -> adapter -> runtime
-
 local REPO     = "kEn840525/HarumaV4"
 local BRANCH   = "main"
 local BASE_URL = "https://raw.githubusercontent.com/" .. REPO .. "/" .. BRANCH .. "/"
-
 -- file cache, cold start pulls ~70 files so this keeps restarts fast
 -- bump the V number to force a full refresh, cache also self-expires after 1h
-local CACHE_MARK = "--HV4_FILE_CACHE_V1"
+local CACHE_MARK = "--HV4_FILE_CACHE_V2"
 local CACHE_TTL  = 3600
 local CACHE_DIR  = "harumav4_cache"
-
 local function log(msg)
 	warn("[HarumaV4] " .. tostring(msg))
 end
-
 if not loadstring then
 	log("no loadstring on this executor, aborting")
 	return
 end
-
 local wf, rf, mkf
 local fsOK = false
 do
@@ -34,11 +29,9 @@ do
 		pcall(mkf, CACHE_DIR)
 	end
 end
-
 local function cacheName(path)
 	return CACHE_DIR .. "/" .. path:gsub("[^%w]", "_") .. ".lua"
 end
-
 local function fetch(path)
 	-- cache first: MARK + timestamp + body
 	if fsOK then
@@ -54,7 +47,6 @@ local function fetch(path)
 			end
 		end
 	end
-
 	local ok, result = pcall(function()
 		return game:HttpGet(BASE_URL .. path)
 	end)
@@ -64,13 +56,11 @@ local function fetch(path)
 		or result:find("<!DOCTYPE", 1, true) then
 		return nil, "failed to fetch " .. path .. " (missing file or wrong case?)"
 	end
-
 	if fsOK then
 		pcall(wf, cacheName(path), CACHE_MARK .. "\n" .. tostring(os.time()) .. "\n" .. result)
 	end
 	return result
 end
-
 local function execute(path)
 	local source, err = fetch(path)
 	if not source then
@@ -82,7 +72,6 @@ local function execute(path)
 	end
 	return chunk()
 end
-
 local function create(path, deps)
 	local factory = execute(path)
 	if type(factory) ~= "function" then
@@ -90,10 +79,8 @@ local function create(path, deps)
 	end
 	return factory(deps)
 end
-
 local okInit, initErr = pcall(function()
 	local deps = {}
-
 	-- core, original build order
 	deps.profiler   = create("src/core/profiler.lua",   deps)
 	deps.env        = create("src/core/env.lua",        deps)
@@ -111,21 +98,24 @@ local okInit, initErr = pcall(function()
 	deps.icons      = create("src/core/icons.lua",      deps)
 	deps.core       = create("src/core/core.lua",       deps)
 	deps.helpers    = create("src/helpers/init.lua",    deps)
-
 	-- manifest decides which module files exist, nothing is hardcoded here
 	local manifest = execute("manifest.lua")
 	if type(manifest) ~= "table" or type(manifest.modules) ~= "table" then
 		error("[HarumaV4] manifest.lua is malformed (expected a .modules table)", 0)
 	end
-
+	-- tolerant module load: missing or broken files are skipped, not fatal
 	deps.modules = {}
 	for _, entry in ipairs(manifest.modules) do
-		deps.modules[entry.key] = create(entry.path, deps)
+		local ok_mod, result = pcall(create, entry.path, deps)
+		if ok_mod and type(result) == "function" then
+			deps.modules[entry.key] = result
+		else
+			local why = ok_mod and "did not return a factory function" or tostring(result)
+			warn("[HarumaV4] skipped module " .. tostring(entry.name) .. " (" .. tostring(entry.path) .. ") | " .. why)
+		end
 	end
-
 	-- every factory registered before the gui mounts
 	deps.module_registry = create("src/modules/init.lua", deps)
-
 	-- gui stays one closure on purpose, keeps its internal upvalues intact
 	local gui_src = fetch("src/gui/main.lua")
 	if not gui_src then
@@ -136,12 +126,10 @@ local okInit, initErr = pcall(function()
 		error("[HarumaV4] gui compile error | " .. tostring(gui_err), 0)
 	end
 	gui_chunk()
-
 	deps.adapter = create("src/adapter/init.lua", deps)
 	deps.runtime = create("src/runtime/init.lua", deps)
 	return deps.runtime
 end)
-
 if not okInit then
 	log("load failed: " .. tostring(initErr))
 	log("if the repo was pushed <5 min ago this is most likely raw cache, retry in a bit")
