@@ -2,7 +2,7 @@
 --!nocheck
 -- ADVANCE split-repository loader.
 -- Replace USERNAME/REPOSITORY with the public GitHub repository path.
-local BASE_URL = "https://raw.githubusercontent.com/USERNAME/REPOSITORY/main/"
+local BASE_URL = "https://raw.githubusercontent.com/kEn840525/HarumaV4/main/"
 
 local function fetch(path)
     local ok, result = pcall(function()
