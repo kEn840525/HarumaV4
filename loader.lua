@@ -6,7 +6,8 @@ local BRANCH   = "main"
 local BASE_URL = "https://raw.githubusercontent.com/" .. REPO .. "/" .. BRANCH .. "/"
 -- file cache, cold start pulls ~70 files so this keeps restarts fast
 -- bump the V number to force a full refresh, cache also self-expires after 1h
-local CACHE_MARK = "--HV4_FILE_CACHE_V2"
+-- modules + manifest never touch the cache so overwritten files show up instantly
+local CACHE_MARK = "--HV4_FILE_CACHE_V3"
 local CACHE_TTL  = 3600
 local CACHE_DIR  = "harumav4_cache"
 local function log(msg)
@@ -32,9 +33,9 @@ end
 local function cacheName(path)
 	return CACHE_DIR .. "/" .. path:gsub("[^%w]", "_") .. ".lua"
 end
-local function fetch(path)
-	-- cache first: MARK + timestamp + body
-	if fsOK then
+local function fetch(path, no_cache)
+	-- cache first: MARK + timestamp + body (skipped when no_cache)
+	if fsOK and not no_cache then
 		local ok, c = pcall(rf, cacheName(path))
 		if ok and type(c) == "string" and c:sub(1, #CACHE_MARK) == CACHE_MARK then
 			local rest = c:sub(#CACHE_MARK + 2)
@@ -56,13 +57,13 @@ local function fetch(path)
 		or result:find("<!DOCTYPE", 1, true) then
 		return nil, "failed to fetch " .. path .. " (missing file or wrong case?)"
 	end
-	if fsOK then
+	if fsOK and not no_cache then
 		pcall(wf, cacheName(path), CACHE_MARK .. "\n" .. tostring(os.time()) .. "\n" .. result)
 	end
 	return result
 end
-local function execute(path)
-	local source, err = fetch(path)
+local function execute(path, no_cache)
+	local source, err = fetch(path, no_cache)
 	if not source then
 		error("[HarumaV4] " .. tostring(err), 0)
 	end
@@ -72,8 +73,8 @@ local function execute(path)
 	end
 	return chunk()
 end
-local function create(path, deps)
-	local factory = execute(path)
+local function create(path, deps, no_cache)
+	local factory = execute(path, no_cache)
 	if type(factory) ~= "function" then
 		error("[HarumaV4] " .. path .. " did not return a factory function", 0)
 	end
@@ -98,15 +99,15 @@ local okInit, initErr = pcall(function()
 	deps.icons      = create("src/core/icons.lua",      deps)
 	deps.core       = create("src/core/core.lua",       deps)
 	deps.helpers    = create("src/helpers/init.lua",    deps)
-	-- manifest decides which module files exist, nothing is hardcoded here
-	local manifest = execute("manifest.lua")
+	-- modules + manifest are always fetched fresh so overwritten files show up instantly
+	local manifest = execute("manifest.lua", true)
 	if type(manifest) ~= "table" or type(manifest.modules) ~= "table" then
 		error("[HarumaV4] manifest.lua is malformed (expected a .modules table)", 0)
 	end
 	-- tolerant module load: missing or broken files are skipped, not fatal
 	deps.modules = {}
 	for _, entry in ipairs(manifest.modules) do
-		local ok_mod, result = pcall(create, entry.path, deps)
+		local ok_mod, result = pcall(create, entry.path, deps, true)
 		if ok_mod and type(result) == "function" then
 			deps.modules[entry.key] = result
 		else
