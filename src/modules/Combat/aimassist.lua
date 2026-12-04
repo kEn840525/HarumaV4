@@ -20,8 +20,9 @@ return function(deps)
 
     local module_aimassist = (function()
 local Helpers = helpers
-local head_parts = { "Head", "HeadRig" }
-local torso_parts = { "RootPart", "Torso", "UpperTorso" }
+-- BedWars hitbox part names, tried in order; falls back to the root position
+local body_parts = { "HitBox", "Hitbox", "hitbox" }
+local head_parts = { "HeadHitBox", "HeadHitbox", "Head", "HeadRig" }
 return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 	local entity = Advance.entity
 	local store = Advance.store
@@ -38,9 +39,9 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 	})
 	local aim_part = handle:CreateDropdown({
 		Name = "Aim part",
-		Default = "Torso",
-		List = { "Torso", "Head" },
-		Tooltip = "Body part to aim at",
+		Default = "Body",
+		List = { "Body", "Head" },
+		Tooltip = "Body hitbox or head area",
 	})
 	local max_angle = handle:CreateSlider({
 		Name = "Max angle",
@@ -95,14 +96,13 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 	local search_interval = 0.15
 	local function get_aim_position(target: any): any
 		local character = target.character
-		if not character then
-			return target.root_position
-		end
-		local names = aim_part.Value == "Head" and head_parts or torso_parts
-		for _, name in names do
-			local part = character:FindFirstChild(name)
-			if part and part:IsA("BasePart") then
-				return part.Position
+		if character then
+			local names = aim_part.Value == "Head" and head_parts or body_parts
+			for _, name in names do
+				local part = character:FindFirstChild(name)
+				if part and part:IsA("BasePart") then
+					return part.Position
+				end
 			end
 		end
 		return target.root_position
