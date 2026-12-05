@@ -5453,9 +5453,14 @@ function mainapi:Load(skipgui, profile)
 
 	if isfile('newvape/profiles/'..self.Profile..self.Place..'.txt') then
 		local savedata = loadJson('newvape/profiles/'..self.Profile..self.Place..'.txt')
-		if not savedata then
+				if not savedata then
 			savedata = {Categories = {}, Modules = {}, Legit = {}}
 			self:CreateNotification('Vape', 'Failed to load '..self.Profile..' profile.', 10, 'alert')
+			task.delay(1, function()
+				pcall(function()
+					self:Save()
+				end)
+			end)
 		end
 
 		for i, v in savedata.Categories do
