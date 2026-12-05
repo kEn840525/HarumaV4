@@ -21,8 +21,8 @@ return function(deps)
     local module_aimassist = (function()
 local Helpers = helpers
 -- BedWars hitbox part names, tried in order; falls back to the root position
-local body_parts = { "HitBox", "Hitbox", "hitbox" }
-local head_parts = { "HeadHitBox", "HeadHitbox", "Head", "HeadRig" }
+local body_parts = { "UpperTorso", "Torso", "HumanoidRootPart" }
+local head_parts = { "Head" }
 return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 	local entity = Advance.entity
 	local store = Advance.store
