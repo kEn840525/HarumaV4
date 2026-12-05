@@ -3878,6 +3878,7 @@ function mainapi:CreateCategory(categorysettings)
 		end
 
 		function moduleapi:Toggle(multiple)
+			print('[gui] Toggle '..tostring(modulesettings.Name)..' -> '..tostring(self.Enabled))
 			if mainapi.ThreadFix then
 				setthreadidentity(8)
 			end
