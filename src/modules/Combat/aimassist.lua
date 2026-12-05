@@ -251,3 +251,6 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 			warn("[AimAssist] off")
 		end
 	end
+    end)()
+    return module_aimassist
+end
