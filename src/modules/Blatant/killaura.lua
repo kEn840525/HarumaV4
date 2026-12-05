@@ -61,7 +61,7 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		Name = "Triple mode",
 		Default = "Delta",
 		List = { "Off", "Delta", "Charge" },
-		Tooltip = "One swing = 3 hits. Delta varies lastSwingServerTimeDelta 0/0.5/1, Charge varies chargeRatio 0/0.5/1, Off = single hit",
+		Tooltip = "One swing = 3 damage packets. Delta varies lastSwingServerTimeDelta 0/0.5/1, Charge varies chargeRatio 0/0.5/1, Off = single hit",
 	})
 	local swing_range = handle:CreateSlider({
 		Name = "Swing range",
@@ -147,6 +147,8 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 	-- ---------- state ----------
 	local attack_remote: any = nil
 	local remote_next_try = 0
+	local remote_dumped = false
+	local retry_count = 0
 	local sword_controller: any = nil
 	local session = 0
 	local last_send = 0
@@ -216,8 +218,8 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		end
 		return nil
 	end
-	-- deep scan: walks the deps table up to 4 levels looking for an attack remote
-	local function scan_table_for_remote(root: any): any
+	-- exact-name only: substring matching once grabbed HangingSkeletonAttack (mob remote) by mistake
+	local function scan_table_exact(root: any): any
 		local seen = {}
 		local function walk(t: any, depth: number): any
 			if depth > 4 or typeof(t) ~= "table" or seen[t] then
@@ -226,9 +228,7 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 			seen[t] = true
 			for k, v in t do
 				if typeof(v) == "Instance" and v:IsA("RemoteEvent") then
-					local key_hit = tostring(k):lower():find("attack") ~= nil
-					local name_hit = v.Name:lower():find("attack") ~= nil
-					if key_hit or name_hit then
+					if tostring(k):lower() == "attackentity" or v.Name:lower() == "attackentity" then
 						return v
 					end
 				elseif typeof(v) == "table" then
@@ -242,7 +242,24 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		end
 		return walk(root, 0)
 	end
-	-- retries every 2s until found; a failed scan never latches anymore
+	local function dump_remote_list()
+		remote_dumped = true
+		local total = 0
+		local lines: { string } = {}
+		for _, d in replicated_storage:GetDescendants() do
+			if d:IsA("RemoteEvent") then
+				total += 1
+				if #lines < 40 then
+					lines[#lines + 1] = d.Name .. "  |  " .. d:GetFullName()
+				end
+			end
+		end
+		warn("[Killaura] no 'AttackEntity' remote exists. All " .. tostring(total) .. " RemoteEvents (first 40):")
+		for _, line in lines do
+			warn("[Killaura][remotes] " .. line)
+		end
+		warn("[Killaura] copy the [remotes] lines to chat so the real attack remote can be identified")
+	end
 	local function detect_remote(): any
 		if attack_remote ~= nil then
 			return attack_remote
@@ -252,22 +269,27 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 			return nil
 		end
 		remote_next_try = now + 2
+		retry_count += 1
 		if typeof(remotes) == "table" then
-			local found = scan_table_for_remote(remotes)
+			local found = scan_table_exact(remotes)
 			if found then
 				attack_remote = found
-				warn("[Killaura] AttackEntity remote via deps scan: " .. found:GetFullName())
+				warn("[Killaura] AttackEntity remote via deps: " .. found:GetFullName())
 				return found
 			end
 		end
 		for _, d in replicated_storage:GetDescendants() do
-			if d:IsA("RemoteEvent") and d.Name:lower():find("attack") then
+			if d:IsA("RemoteEvent") and d.Name:lower() == "attackentity" then
 				attack_remote = d
 				warn("[Killaura] AttackEntity remote via ReplicatedStorage: " .. d:GetFullName())
 				return d
 			end
 		end
-		warn("[Killaura] AttackEntity not found yet - retrying every 2s (hits start once found)")
+		if not remote_dumped then
+			dump_remote_list()
+		elseif retry_count % 8 == 0 then
+			warn("[Killaura] AttackEntity still not found - waiting for remote list from you")
+		end
 		return nil
 	end
 	local function menu_open(): boolean
