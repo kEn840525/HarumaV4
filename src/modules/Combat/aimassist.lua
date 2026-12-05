@@ -226,17 +226,28 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		-- hard snap: the camera is overwritten right before the frame is drawn
 		camera.CFrame = CFrame.lookAt(camera.CFrame.p, goal_position)
 	end
+	local render_conn: RBXScriptConnection? = nil
 	return function(enabled: boolean)
 		pcall(function()
 			run_service:UnbindFromRenderStep(RENDER_STEP)
 		end)
+		if render_conn then
+			render_conn:Disconnect()
+			render_conn = nil
+		end
 		last_target = nil
 		next_search = 0
 		if enabled then
-			run_service:BindToRenderStep(RENDER_STEP, Enum.RenderPriority.Last.Value + 1, on_render)
+			local ok_bind = pcall(function()
+				run_service:BindToRenderStep(RENDER_STEP, Enum.RenderPriority.Last.Value + 1, on_render)
+			end)
+			if ok_bind then
+				warn("[AimAssist] lock active (renderstep)")
+			else
+				render_conn = run_service.RenderStepped:Connect(on_render)
+				warn("[AimAssist] lock active (renderstepped fallback)")
+			end
+		else
+			warn("[AimAssist] off")
 		end
 	end
-end
-    end)()
-    return module_aimassist
-end
