@@ -17,7 +17,6 @@ return function(deps)
     local guidraw = deps.guidraw
     local icons = deps.icons
     local core = deps.core
-
     local module_aimassist = (function()
 local Helpers = helpers
 -- BedWars hitbox part names, tried in order; falls back to the root position
@@ -46,10 +45,10 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 	local max_angle = handle:CreateSlider({
 		Name = "Max angle",
 		Min = 1,
-		Max = 180,
-		Default = 70,
+		Max = 360,
+		Default = 180,
 		Suffix = "deg",
-		Tooltip = "Aims only inside this screen angle",
+		Tooltip = "Lock angle, 180+ locks everything",
 	})
 	local distance = handle:CreateSlider({
 		Name = "Distance",
@@ -93,7 +92,7 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 	local RENDER_STEP = "hv4_aimassist_lock"
 	local last_target: any = nil
 	local next_search = 0
-	local search_interval = 0.15
+	local search_interval = 0.05
 	local function get_aim_position(target: any): any
 		local character = target.character
 		if character then
@@ -201,12 +200,14 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 			return
 		end
 		local local_root: Vector3 = local_entity.root_position
-		-- camera-based FOV gate: locks only inside the visible screen angle
-		local cam_look = camera.CFrame.LookVector * Vector3.new(1, 0, 1)
-		local to_target = (target.root_position - local_root) * Vector3.new(1, 0, 1)
-		if cam_look.Magnitude > 0 and to_target.Magnitude > 0 then
-			if not Helpers.angle_gate(cam_look.Unit, to_target.Unit, max_angle.Value) then
-				return
+		-- angle gate: under 180 aims inside this screen angle, 180+ always locks
+		if max_angle.Value < 180 then
+			local cam_look = camera.CFrame.LookVector * Vector3.new(1, 0, 1)
+			local to_target = (target.root_position - local_root) * Vector3.new(1, 0, 1)
+			if cam_look.Magnitude > 0 and to_target.Magnitude > 0 then
+				if not Helpers.angle_gate(cam_look.Unit, to_target.Unit, max_angle.Value) then
+					return
+				end
 			end
 		end
 		local aim_pos = get_aim_position(target)
