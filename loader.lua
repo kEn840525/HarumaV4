@@ -105,6 +105,7 @@ local okInit, initErr = pcall(function()
 		error("[HarumaV4] manifest.lua is malformed (expected a .modules table)", 0)
 	end
 	-- tolerant module load: missing or broken files are skipped, not fatal
+	deps.manifest = manifest
 	deps.modules = {}
 	for _, entry in ipairs(manifest.modules) do
 		local ok_mod, result = pcall(create, entry.path, deps, true)
