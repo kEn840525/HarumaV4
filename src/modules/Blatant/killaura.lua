@@ -37,6 +37,7 @@ local CD_CORRECTION = (0.017999999225139618 / 10) + 0.013412
 local FURY_SCALE = 0.65
 local FLAT = Vector3.new(1, 0, 1)
 local TICK = 1 / 60
+local TRIPLE_STEPS = { 0, 0.5, 1 }
 return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 	local entity = Advance.entity
 	local store = Advance.store
@@ -56,10 +57,11 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		Default = 36,
 		Tooltip = "Requested swing rate. Server ticks auto-align; ghosts push the interval open, confirms close it",
 	})
-	local triple_hit = handle:CreateToggle({
-		Name = "Triple hit",
-		Default = true,
-		Tooltip = "One swing fires 3 hits with chargeRatio 0, 0.5, 1 - triples damage per swing without extra swings",
+	local triple_mode = handle:CreateDropdown({
+		Name = "Triple mode",
+		Default = "Delta",
+		List = { "Off", "Delta", "Charge" },
+		Tooltip = "One swing = 3 hits. Delta varies lastSwingServerTimeDelta 0/0.5/1, Charge varies chargeRatio 0/0.5/1, Off = single hit",
 	})
 	local swing_range = handle:CreateSlider({
 		Name = "Swing range",
@@ -91,7 +93,7 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		Min = 1,
 		Max = 5,
 		Default = 3,
-		Tooltip = "Targets cycled per attack window",
+		Tooltip = "Targets cycled per attack window (1 in this build until entity:all is supported)",
 	})
 	local airhit_chance = handle:CreateSlider({
 		Name = "Airhit chance",
@@ -144,7 +146,7 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 	})
 	-- ---------- state ----------
 	local attack_remote: any = nil
-	local remote_checked = false
+	local remote_next_try = 0
 	local sword_controller: any = nil
 	local session = 0
 	local last_send = 0
@@ -214,18 +216,83 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		end
 		return nil
 	end
+	-- deep scan: walks the deps table up to 4 levels looking for an attack remote
+	local function scan_table_for_remote(root: any): any
+		local seen = {}
+		local function walk(t: any, depth: number): any
+			if depth > 4 or typeof(t) ~= "table" or seen[t] then
+				return nil
+			end
+			seen[t] = true
+			for k, v in t do
+				if typeof(v) == "Instance" and v:IsA("RemoteEvent") then
+					local key_hit = tostring(k):lower():find("attack") ~= nil
+					local name_hit = v.Name:lower():find("attack") ~= nil
+					if key_hit or name_hit then
+						return v
+					end
+				elseif typeof(v) == "table" then
+					local found = walk(v, depth + 1)
+					if found then
+						return found
+					end
+				end
+			end
+			return nil
+		end
+		return walk(root, 0)
+	end
+	-- retries every 2s until found; a failed scan never latches anymore
+	local function detect_remote(): any
+		if attack_remote ~= nil then
+			return attack_remote
+		end
+		local now = tick()
+		if now < remote_next_try then
+			return nil
+		end
+		remote_next_try = now + 2
+		if typeof(remotes) == "table" then
+			local found = scan_table_for_remote(remotes)
+			if found then
+				attack_remote = found
+				warn("[Killaura] AttackEntity remote via deps scan: " .. found:GetFullName())
+				return found
+			end
+		end
+		for _, d in replicated_storage:GetDescendants() do
+			if d:IsA("RemoteEvent") and d.Name:lower():find("attack") then
+				attack_remote = d
+				warn("[Killaura] AttackEntity remote via ReplicatedStorage: " .. d:GetFullName())
+				return d
+			end
+		end
+		warn("[Killaura] AttackEntity not found yet - retrying every 2s (hits start once found)")
+		return nil
+	end
 	local function menu_open(): boolean
 		if not app_checked then
 			app_checked = true
 			pcall(function()
-				local app = remotes.knit and remotes.knit.Controllers and remotes.knit.Controllers.AppController
-				if app and app.isLayerOpen and app.UILayers then
-					app_open_fn = function()
-						return app:isLayerOpen(app.UILayers.MAIN) == true
+				local controllers = remotes.knit and remotes.knit.Controllers
+				if typeof(controllers) == "table" then
+					for _, ctrl in controllers do
+						if typeof(ctrl) == "table" and type(ctrl.isLayerOpen) == "function" and ctrl.UILayers then
+							local layers = ctrl.UILayers
+							app_open_fn = function()
+								local main = layers.MAIN
+								if main == nil then
+									return false
+								end
+								return ctrl:isLayerOpen(main) == true
+							end
+							warn("[Killaura] GUI check: layer controller found (scan)")
+							break
+						end
 					end
-					warn("[Killaura] GUI check: AppController ok")
-				else
-					warn("[Killaura] GUI check: AppController not found, check inactive")
+				end
+				if not app_open_fn then
+					warn("[Killaura] GUI check: no layer controller, check inactive")
 				end
 			end)
 		end
@@ -250,33 +317,6 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 			end
 		end)
 		return sword_controller
-	end
-	local function detect_remote(): any
-		if attack_remote ~= nil then
-			return attack_remote
-		end
-		if remote_checked then
-			return nil
-		end
-		remote_checked = true
-		if typeof(remotes) == "table" then
-			for k, v in remotes do
-				if typeof(v) == "Instance" and v:IsA("RemoteEvent") and tostring(k):lower():find("attack") then
-					attack_remote = v
-					warn("[Killaura] AttackEntity remote via deps: " .. v:GetFullName())
-					return v
-				end
-			end
-		end
-		for _, d in replicated_storage:GetDescendants() do
-			if d:IsA("RemoteEvent") and d.Name:lower():find("attackentity") then
-				attack_remote = d
-				warn("[Killaura] AttackEntity remote via scan: " .. d:GetFullName())
-				return d
-			end
-		end
-		warn("[Killaura] AttackEntity remote NOT found - hits disabled, report this line")
-		return nil
 	end
 	local function ent_health(e: any): number
 		local hum = e.character and e.character:FindFirstChildOfClass("Humanoid")
@@ -364,15 +404,22 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		local d = tp - hp
 		local dir = d.Magnitude > 0.001 and d.Unit or Vector3.new(0, -1, 0)
 		local now_srv = workspace:GetServerTimeNow()
-		-- triple hit: chargeRatio 0 -> 0.5 -> 1 in one swing, exactly in that order
-		local ratios = triple_hit.Enabled and { 0, 0.5, 1 } or { 0 }
+		local mode = triple_mode.Value
+		local count = mode == "Off" and 1 or 3
 		local fired = 0
-		for _, ratio in ratios do
+		for i = 1, count do
+			local ratio = 0
+			local delta = 0.5
+			if mode == "Charge" then
+				ratio = TRIPLE_STEPS[i]
+			elseif mode == "Delta" then
+				delta = TRIPLE_STEPS[i]
+			end
 			local ok = pcall(function()
 				remote:FireServer({
 					weapon = tool,
 					chargedAttack = { chargeRatio = ratio },
-					lastSwingServerTimeDelta = 0.5,
+					lastSwingServerTimeDelta = delta,
 					entityInstance = target.character,
 					validate = {
 						raycast = { cameraPosition = { value = hp }, cursorDirection = { value = dir } },
@@ -438,6 +485,7 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 	local function on_heart(_dt: number)
 		local now_srv = workspace:GetServerTimeNow()
 		poll_confirms(now_srv)
+		detect_remote()
 		local blocked = false
 		if not entity.is_alive then
 			blocked = true
@@ -553,8 +601,8 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		if ghost_stats.Enabled and sent_total > 0 and tick() - stats_last_print >= 5 then
 			stats_last_print = tick()
 			print(string.format(
-				"[Killaura][stats] sent %d (x%d fired) confirm %d ghost %d (%d%%) | %d ticks (%.1f swings/10s)",
-				sent_total, math.floor(fired_total / sent_total + 0.5),
+				"[Killaura][stats] sent %d (x%.1f fired) confirm %d ghost %d (%d%%) | %d ticks (%.1f swings/10s)",
+				sent_total, sent_total > 0 and fired_total / sent_total or 0,
 				confirm_total, ghost_total,
 				math.floor((ghost_total / sent_total) * 100),
 				tick_cur, 10 / (tick_cur * TICK)))
@@ -569,7 +617,7 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		table.clear(pending)
 		next_allowed = 0
 		if enabled then
-			remote_checked = false
+			remote_next_try = 0
 			detect_remote()
 			resolve_swing_controller()
 			menu_open()
@@ -577,8 +625,7 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 			tick_cur = tick_floor
 			scan_at = 0
 			heart_conn = run_service.Heartbeat:Connect(on_heart)
-			warn("[Killaura] active - " .. tostring(hits_setting.Value) .. " swings/10s"
-				.. (triple_hit.Enabled and " x3 (ratio 0/0.5/1)" or "")
+			warn("[Killaura] active - " .. tostring(hits_setting.Value) .. " swings/10s, triple=" .. tostring(triple_mode.Value)
 				.. ", tick " .. tostring(tick_cur) .. " (ghost auto-brake on)")
 		else
 			confirm_streak = 0
