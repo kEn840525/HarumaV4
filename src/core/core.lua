@@ -140,13 +140,18 @@ function ModuleRegistry.mount(self: typeof(ModuleRegistry), Advance: any, gui: a
 			return category:CreateModule({
 				Name = name,
 			Function = function(enabled: boolean)
-				if handler ~= nil then
-					local gate = Advance.startup_gate
-					if gate and gate.active and name ~= "MatchDodge" then
-						gate.deferred[name] = { handler = handler, enabled = enabled }
-						return
-					end
-					Profiler:measure("module:" .. name, handler :: (boolean) -> (), enabled)
+				if handler == nil then
+					warn("[HarumaV4] toggle skipped, module never built: " .. name)
+					return
+				end
+				local gate = Advance.startup_gate
+				if gate and gate.active and name ~= "MatchDodge" then
+					gate.deferred[name] = { handler = handler, enabled = enabled }
+					return
+				end
+				local ok_call, call_err = pcall(handler, enabled)
+				if not ok_call then
+					warn("[HarumaV4] handler error in " .. name .. ": " .. tostring(call_err))
 				end
 			end,
 			})
@@ -160,8 +165,9 @@ function ModuleRegistry.mount(self: typeof(ModuleRegistry), Advance: any, gui: a
 		local ok_factory, result = pcall(def.factory, Advance, handle)
 		if ok_factory and type(result) == "function" then
 			handler = result
-		elseif not ok_factory then
-			Advance.notify.error("Advance", ("module %s failed to build: %s"):format(name, tostring(result)))
+		else
+			local why = ok_factory and "factory returned no function (got " .. typeof(result) .. ")" or tostring(result)
+			warn("[HarumaV4] module build failed: " .. name .. " | " .. why)
 		end
 	end
 end
