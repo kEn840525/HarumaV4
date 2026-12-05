@@ -5441,7 +5441,7 @@ function mainapi:Load(skipgui, profile)
 			end
 		end
 	end
-	self.Profile = profile or guidata.Profile or 'default'
+		self.Profile = 'default'
 	self.Profiles = guidata.Profiles or {{
 		Name = 'default', Bind = {}
 	}}
