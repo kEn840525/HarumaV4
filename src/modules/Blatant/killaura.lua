@@ -23,9 +23,6 @@ local input_service = game:GetService("UserInputService")
 local players_service = game:GetService("Players")
 local replicated_storage = game:GetService("ReplicatedStorage")
 local local_player = players_service.LocalPlayer
--- ============================================================
--- SwordTiming constants (CATVAPE port) + server tick scheduling
--- ============================================================
 local WeaponSpacing: { [number]: number } = {
 	[0.21] = 0.229,
 	[0.25] = 0.249,
@@ -62,6 +59,11 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		Default = "Delta",
 		List = { "Off", "Delta", "Charge" },
 		Tooltip = "One swing = 3 damage packets. Delta varies lastSwingServerTimeDelta 0/0.5/1, Charge varies chargeRatio 0/0.5/1, Off = single hit",
+	})
+	local debug_log = handle:CreateToggle({
+		Name = "Debug log",
+		Default = false,
+		Tooltip = "Prints every send, block reason, confirm and ghost to the console (F9)",
 	})
 	local swing_range = handle:CreateSlider({
 		Name = "Swing range",
@@ -174,7 +176,26 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 	local app_checked = false
 	local swing_checked = false
 	local meta_warned = false
+	local last_block_print = 0
+	local last_block_reason = ""
 	local run_service = game:GetService("RunService")
+	local function dbg(msg: string)
+		if debug_log.Enabled then
+			print("[Killaura][dbg] " .. msg)
+		end
+	end
+	local function dbg_block(reason: string)
+		if not debug_log.Enabled then
+			return
+		end
+		local now = tick()
+		if reason == last_block_reason and now - last_block_print < 2 then
+			return
+		end
+		last_block_reason = reason
+		last_block_print = now
+		print("[Killaura][dbg] blocked: " .. reason)
+	end
 	local function is_sword_tool(tool: any): boolean
 		if not tool then
 			return false
@@ -257,8 +278,6 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		end
 		return nil
 	end
-	-- the game sends sword hits through ZAP (binary buffer), so a plain remote cannot exist.
-	-- instead of dumping 1525 remotes, dump the game's own controllers: the send function lives there.
 	local function dump_controllers()
 		remote_dumped = true
 		pcall(function()
@@ -466,10 +485,12 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 	local function send_hit(target: any, tool: any): boolean
 		local remote = detect_remote()
 		if not remote then
+			dbg_block("attack remote not found yet")
 			return false
 		end
 		local lp = entity.local_entity
 		if not lp or not lp.root_position then
+			dbg_block("local entity not ready")
 			return false
 		end
 		local tp = target.root_position
@@ -480,6 +501,7 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		local mode = triple_mode.Value
 		local count = mode == "Off" and 1 or 3
 		local fired = 0
+		local last_err = ""
 		for i = 1, count do
 			local ratio = 0
 			local delta = 0.5
@@ -488,7 +510,7 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 			elseif mode == "Delta" then
 				delta = TRIPLE_STEPS[i]
 			end
-			local ok = pcall(function()
+			local ok, err = pcall(function()
 				remote:FireServer({
 					weapon = tool,
 					chargedAttack = { chargeRatio = ratio },
@@ -503,9 +525,14 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 			end)
 			if ok then
 				fired += 1
+				dbg(string.format("send -> %s dist=%.1f mode=%s pkt%d ratio=%.1f delta=%.2f",
+					target.character and target.character.Name or "?", d.Magnitude, mode, i, ratio, delta))
+			else
+				last_err = tostring(err)
 			end
 		end
 		if fired == 0 then
+			dbg("FireServer failed: " .. last_err)
 			return false
 		end
 		fired_total += fired
@@ -536,6 +563,7 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 				if transit >= 0 and transit < 2 then
 					confirm_total += 1
 					confirm_streak += 1
+					dbg(string.format("CONFIRM transit=%.0fms (streak %d)", transit * 1000, confirm_streak))
 					if confirm_streak >= 12 and tick_cur > tick_floor then
 						tick_cur -= 1
 						confirm_streak = 6
@@ -547,8 +575,14 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 				table.remove(pending, i)
 				ghost_total += 1
 				confirm_streak = 0
+				dbg(string.format("GHOST - no server confirm in %.2fs (total %d)", entry.life, ghost_total))
 				if tick_cur < 20 then
 					tick_cur += 1
+				end
+				-- every packet ghosted with zero confirms = the address is probably dead; escalate automatically
+				if ghost_total >= 6 and confirm_total == 0 and not remote_dumped then
+					warn("[Killaura] 6 sends, 0 confirms - SwordHit may be unused on this version, dumping controllers")
+					dump_controllers()
 				end
 				continue
 			end
@@ -562,31 +596,41 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		local blocked = false
 		if not entity.is_alive then
 			blocked = true
+			dbg_block("dead")
 		end
 		if not blocked and require_mouse.Enabled and not input_service:IsMouseButtonPressed(0) then
 			blocked = true
+			dbg_block("mouse not held (Require mouse down)")
 		end
 		if not blocked and gui_check.Enabled and menu_open() then
 			blocked = true
+			dbg_block("menu open (GUI check)")
 		end
 		if not blocked and attackable_check.Enabled then
 			local ch = local_player and local_player.Character
 			if not ch then
 				blocked = true
+				dbg_block("no character")
 			else
 				local stunned = ch:GetAttribute("StunnedUntilTime") or 0
 				if stunned > now_srv or ch:FindFirstChild("elk") then
 					blocked = true
+					dbg_block("stunned or mounted (Attackable check)")
 				end
 			end
 		end
 		local tool = not blocked and find_sword() or nil
+		if not tool and not blocked then
+			dbg_block("no sword held (Limit to items)")
+		end
 		if tool then
 			local meta = item_meta_of(tool.Name)
 			if meta and not meta.sword then
 				tool = nil
+				dbg_block("held item is not a sword")
 			elseif not meta and not is_sword_tool(tool) then
 				tool = nil
+				dbg_block("held item is not a sword (name check)")
 			end
 		end
 		if tool and entity.local_entity and entity.local_entity.root_position then
@@ -608,6 +652,9 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 			local reach = (meta and meta.sword and meta.sword.attackRange) or 14.4
 			local range_limit = math.min(attack_range.Value, reach + 3.2)
 			local candidates = scan_targets()
+			if #candidates == 0 then
+				dbg_block("no target in swing range")
+			end
 			-- rotation: the char we hit last goes to the back of the pool
 			table.sort(candidates, function(a, b)
 				local ra = recent_char ~= nil and a.character == recent_char
@@ -645,6 +692,8 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 								sends += 1
 							end
 						end
+					elseif sends == 0 and #pending >= 2 then
+						dbg_block("waiting - 2 unconfirmed hits in flight (anti-ghost cap)")
 					end
 				end
 			end
