@@ -77,57 +77,18 @@ end
 
 
 
-getgenv().isfile = function(path: string)
-	local rp = rewrite_path(path)
-	if mem_store[rp] or fs.isfile(rp) then return true end
-	local legacy = legacy_profile_path(path)
-	return legacy ~= nil and (mem_store[legacy] ~= nil or fs.isfile(legacy))
-end
-
-getgenv().readfile = function(path: string)
-	local rp = rewrite_path(path)
-	if mem_store[rp] then
-		return mem_store[rp]
+local function rewrite_path(path: string): string
+	local rest = path:gsub("^newvape/profiles/", "")
+	rest = rest:gsub("%.txt$", ".json")
+	if rest:find("%.gui%.json$") then
+		return GUI_ROOT .. "/gui.json"
 	end
-	local ok, data = fs.read(rp)
-	if ok then return data end
-	local legacy = legacy_profile_path(path)
-	if legacy then
-		if mem_store[legacy] then return mem_store[legacy] end
-		local legacy_ok, legacy_data = fs.read(legacy)
-		if legacy_ok then return legacy_data end
+	-- share one profile across lobby/game: drop the trailing place id
+	local name, place = rest:match("^(.-)(%d+)%.json$")
+	if name and place and #name > 0 then
+		rest = name .. ".json"
 	end
-	error(("readfile: %s not found"):format(rp), 2)
-end
-
-getgenv().writefile = function(path: string, data: string)
-	local rp = rewrite_path(path)
-	mem_store[rp] = data
-	if fs_available() then
-		fs.makefolder(rp:match("^(.*)[/\\]") or GUI_ROOT)
-		fs.write(rp, data)
-	end
-end
-
-getgenv().delfile = function(path: string)
-	local rp = rewrite_path(path)
-	mem_store[rp] = nil
-	if fs_available() then
-		fs.delfile(rp)
-	end
-end
-
-getgenv().makefolder = function(path: string)
-	if fs_available() then
-		fs.makefolder(rewrite_path(path))
-	end
-end
-
-getgenv().isfolder = function(path: string)
-	if fs_available() then
-		return fs.isfolder(rewrite_path(path))
-	end
-	return true
+	return GUI_ROOT .. "/" .. rest
 end
 
 
