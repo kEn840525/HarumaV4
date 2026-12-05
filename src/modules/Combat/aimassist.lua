@@ -49,7 +49,7 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		Max = 180,
 		Default = 70,
 		Suffix = "deg",
-		Tooltip = "Only aims when the",
+		Tooltip = "Aims only inside this screen angle",
 	})
 	local distance = handle:CreateSlider({
 		Name = "Distance",
@@ -90,7 +90,7 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		List = { "Distance", "Mouse" },
 		Tooltip = "How to prioritize targets",
 	})
-	local connection: RBXScriptConnection? = nil
+	local RENDER_STEP = "hv4_aimassist_lock"
 	local last_target: any = nil
 	local next_search = 0
 	local search_interval = 0.15
@@ -197,19 +197,15 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 			return
 		end
 		local local_entity = entity.local_entity
-		if not local_entity then
+		if not local_entity or not local_entity.root_position then
 			return
 		end
 		local local_root: Vector3 = local_entity.root_position
-		local local_character = local_entity.character
-		local primary_part = local_character and local_character.PrimaryPart
-		if not local_root or not primary_part then
-			return
-		end
-		local flat_to_target = (target.root_position - local_root) * Vector3.new(1, 0, 1)
-		local flat_facing = primary_part.CFrame.LookVector * Vector3.new(1, 0, 1)
-		if flat_to_target.Magnitude > 0 and flat_facing.Magnitude > 0 then
-			if not Helpers.angle_gate(flat_facing.Unit, flat_to_target.Unit, max_angle.Value) then
+		-- camera-based FOV gate: locks only inside the visible screen angle
+		local cam_look = camera.CFrame.LookVector * Vector3.new(1, 0, 1)
+		local to_target = (target.root_position - local_root) * Vector3.new(1, 0, 1)
+		if cam_look.Magnitude > 0 and to_target.Magnitude > 0 then
+			if not Helpers.angle_gate(cam_look.Unit, to_target.Unit, max_angle.Value) then
 				return
 			end
 		end
@@ -227,17 +223,17 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		if look_offset.Magnitude < 0.1 then
 			return
 		end
+		-- hard snap: the camera is overwritten right before the frame is drawn
 		camera.CFrame = CFrame.lookAt(camera.CFrame.p, goal_position)
 	end
 	return function(enabled: boolean)
-		if connection then
-			connection:Disconnect()
-			connection = nil
-		end
+		pcall(function()
+			run_service:UnbindFromRenderStep(RENDER_STEP)
+		end)
 		last_target = nil
 		next_search = 0
 		if enabled then
-			connection = run_service.PostSimulation:Connect(on_render)
+			run_service:BindToRenderStep(RENDER_STEP, Enum.RenderPriority.Last.Value + 1, on_render)
 		end
 	end
 end
