@@ -54,7 +54,12 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		Min = 30,
 		Max = 38,
 		Default = 36,
-		Tooltip = "Requested hit rate. Server ticks auto-align; ghosts push the interval open, confirms close it",
+		Tooltip = "Requested swing rate. Server ticks auto-align; ghosts push the interval open, confirms close it",
+	})
+	local triple_hit = handle:CreateToggle({
+		Name = "Triple hit",
+		Default = true,
+		Tooltip = "One swing fires 3 hits with chargeRatio 0, 0.5, 1 - triples damage per swing without extra swings",
 	})
 	local swing_range = handle:CreateSlider({
 		Name = "Swing range",
@@ -149,6 +154,7 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 	local ghost_total = 0
 	local confirm_total = 0
 	local sent_total = 0
+	local fired_total = 0
 	local stats_last_print = 0
 	local scan_cache: { any } = {}
 	local scan_at = 0
@@ -358,22 +364,31 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		local d = tp - hp
 		local dir = d.Magnitude > 0.001 and d.Unit or Vector3.new(0, -1, 0)
 		local now_srv = workspace:GetServerTimeNow()
-		local ok = pcall(function()
-			remote:FireServer({
-				weapon = tool,
-				chargedAttack = { chargeRatio = 0 },
-				lastSwingServerTimeDelta = 0.5,
-				entityInstance = target.character,
-				validate = {
-					raycast = { cameraPosition = { value = hp }, cursorDirection = { value = dir } },
-					targetPosition = { value = tp },
-					selfPosition = { value = hp },
-				},
-			})
-		end)
-		if not ok then
+		-- triple hit: chargeRatio 0 -> 0.5 -> 1 in one swing, exactly in that order
+		local ratios = triple_hit.Enabled and { 0, 0.5, 1 } or { 0 }
+		local fired = 0
+		for _, ratio in ratios do
+			local ok = pcall(function()
+				remote:FireServer({
+					weapon = tool,
+					chargedAttack = { chargeRatio = ratio },
+					lastSwingServerTimeDelta = 0.5,
+					entityInstance = target.character,
+					validate = {
+						raycast = { cameraPosition = { value = hp }, cursorDirection = { value = dir } },
+						targetPosition = { value = tp },
+						selfPosition = { value = hp },
+					},
+				})
+			end)
+			if ok then
+				fired += 1
+			end
+		end
+		if fired == 0 then
 			return false
 		end
+		fired_total += fired
 		sent_total += 1
 		last_send = now_srv
 		local ping = local_player and local_player:GetNetworkPing() or 0.1
@@ -538,10 +553,11 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		if ghost_stats.Enabled and sent_total > 0 and tick() - stats_last_print >= 5 then
 			stats_last_print = tick()
 			print(string.format(
-				"[Killaura][stats] sent %d confirm %d ghost %d (%d%%) | %d ticks (%.1f hits/10s) | floor %d",
-				sent_total, confirm_total, ghost_total,
+				"[Killaura][stats] sent %d (x%d fired) confirm %d ghost %d (%d%%) | %d ticks (%.1f swings/10s)",
+				sent_total, math.floor(fired_total / sent_total + 0.5),
+				confirm_total, ghost_total,
 				math.floor((ghost_total / sent_total) * 100),
-				tick_cur, 10 / (tick_cur * TICK), tick_floor))
+				tick_cur, 10 / (tick_cur * TICK)))
 		end
 	end
 	return function(enabled: boolean)
@@ -561,7 +577,9 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 			tick_cur = tick_floor
 			scan_at = 0
 			heart_conn = run_service.Heartbeat:Connect(on_heart)
-			warn("[Killaura] active - " .. tostring(hits_setting.Value) .. " hits/10s requested, tick " .. tostring(tick_cur) .. " (ghost auto-brake on)")
+			warn("[Killaura] active - " .. tostring(hits_setting.Value) .. " swings/10s"
+				.. (triple_hit.Enabled and " x3 (ratio 0/0.5/1)" or "")
+				.. ", tick " .. tostring(tick_cur) .. " (ghost auto-brake on)")
 		else
 			confirm_streak = 0
 			warn("[Killaura] off")
