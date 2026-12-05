@@ -218,8 +218,8 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		end
 		return nil
 	end
-	-- exact-name only: substring matching once grabbed HangingSkeletonAttack (mob remote) by mistake
-	local function scan_table_exact(root: any): any
+	-- exact-name walk through the deps tables (up to 4 levels)
+	local function scan_table_named(root: any, name: string): any
 		local seen = {}
 		local function walk(t: any, depth: number): any
 			if depth > 4 or typeof(t) ~= "table" or seen[t] then
@@ -228,7 +228,7 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 			seen[t] = true
 			for k, v in t do
 				if typeof(v) == "Instance" and v:IsA("RemoteEvent") then
-					if tostring(k):lower() == "attackentity" or v.Name:lower() == "attackentity" then
+					if tostring(k):lower() == name or v.Name:lower() == name then
 						return v
 					end
 				elseif typeof(v) == "table" then
@@ -242,24 +242,47 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		end
 		return walk(root, 0)
 	end
+	-- combat-filtered dump: substring match instead of the first 40 of 1525
 	local function dump_remote_list()
 		remote_dumped = true
 		local total = 0
+		local combat = 0
 		local lines: { string } = {}
 		for _, d in replicated_storage:GetDescendants() do
 			if d:IsA("RemoteEvent") then
 				total += 1
-				if #lines < 40 then
-					lines[#lines + 1] = d.Name .. "  |  " .. d:GetFullName()
+				local n = d.Name:lower()
+				if n:find("sword") or n:find("hit") or n:find("damage") or n:find("attack") then
+					combat += 1
+					if #lines < 40 then
+						lines[#lines + 1] = d.Name .. "  |  " .. d:GetFullName()
+					end
 				end
 			end
 		end
-		warn("[Killaura] no 'AttackEntity' remote exists. All " .. tostring(total) .. " RemoteEvents (first 40):")
+		warn("[Killaura] of " .. tostring(total) .. " remotes, " .. tostring(combat) .. " look combat-related:")
 		for _, line in lines do
 			warn("[Killaura][remotes] " .. line)
 		end
-		warn("[Killaura] copy the [remotes] lines to chat so the real attack remote can be identified")
+		warn("[Killaura] copy ALL [remotes] lines here so the real sword-hit remote can be picked")
 	end
+	local function try_exact_name(name: string): any
+		if typeof(remotes) == "table" then
+			local found = scan_table_named(remotes, name)
+			if found then
+				warn("[Killaura] " .. name .. " remote via deps: " .. found:GetFullName())
+				return found
+			end
+		end
+		for _, d in replicated_storage:GetDescendants() do
+			if d:IsA("RemoteEvent") and d.Name:lower() == name then
+				warn("[Killaura] " .. name .. " remote via ReplicatedStorage: " .. d:GetFullName())
+				return d
+			end
+		end
+		return nil
+	end
+	-- names come from the CATVAPE source itself: AttackEntity (its alias) and SwordHit (server limiter name)
 	local function detect_remote(): any
 		if attack_remote ~= nil then
 			return attack_remote
@@ -270,25 +293,15 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		end
 		remote_next_try = now + 2
 		retry_count += 1
-		if typeof(remotes) == "table" then
-			local found = scan_table_exact(remotes)
-			if found then
-				attack_remote = found
-				warn("[Killaura] AttackEntity remote via deps: " .. found:GetFullName())
-				return found
-			end
-		end
-		for _, d in replicated_storage:GetDescendants() do
-			if d:IsA("RemoteEvent") and d.Name:lower() == "attackentity" then
-				attack_remote = d
-				warn("[Killaura] AttackEntity remote via ReplicatedStorage: " .. d:GetFullName())
-				return d
-			end
+		local found = try_exact_name("attackentity") or try_exact_name("swordhit")
+		if found then
+			attack_remote = found
+			return found
 		end
 		if not remote_dumped then
 			dump_remote_list()
 		elseif retry_count % 8 == 0 then
-			warn("[Killaura] AttackEntity still not found - waiting for remote list from you")
+			warn("[Killaura] attack remote still not found - paste the [remotes] list from above")
 		end
 		return nil
 	end
