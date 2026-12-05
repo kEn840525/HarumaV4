@@ -218,7 +218,6 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		end
 		return nil
 	end
-	-- exact-name walk through the deps tables (up to 4 levels)
 	local function scan_table_named(root: any, name: string): any
 		local seen = {}
 		local function walk(t: any, depth: number): any
@@ -242,30 +241,6 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		end
 		return walk(root, 0)
 	end
-	-- combat-filtered dump: substring match instead of the first 40 of 1525
-	local function dump_remote_list()
-		remote_dumped = true
-		local total = 0
-		local combat = 0
-		local lines: { string } = {}
-		for _, d in replicated_storage:GetDescendants() do
-			if d:IsA("RemoteEvent") then
-				total += 1
-				local n = d.Name:lower()
-				if n:find("sword") or n:find("hit") or n:find("damage") or n:find("attack") then
-					combat += 1
-					if #lines < 40 then
-						lines[#lines + 1] = d.Name .. "  |  " .. d:GetFullName()
-					end
-				end
-			end
-		end
-		warn("[Killaura] of " .. tostring(total) .. " remotes, " .. tostring(combat) .. " look combat-related:")
-		for _, line in lines do
-			warn("[Killaura][remotes] " .. line)
-		end
-		warn("[Killaura] copy ALL [remotes] lines here so the real sword-hit remote can be picked")
-	end
 	local function try_exact_name(name: string): any
 		if typeof(remotes) == "table" then
 			local found = scan_table_named(remotes, name)
@@ -282,7 +257,70 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 		end
 		return nil
 	end
-	-- names come from the CATVAPE source itself: AttackEntity (its alias) and SwordHit (server limiter name)
+	-- the game sends sword hits through ZAP (binary buffer), so a plain remote cannot exist.
+	-- instead of dumping 1525 remotes, dump the game's own controllers: the send function lives there.
+	local function dump_controllers()
+		remote_dumped = true
+		pcall(function()
+			local zap = replicated_storage:FindFirstChild("ZAP")
+			if zap then
+				local names = {}
+				for _, d in zap:GetDescendants() do
+					names[#names + 1] = d.Name .. "(" .. d.ClassName .. ")"
+				end
+				warn("[Killaura][dump] ZAP folder: " .. table.concat(names, ", "))
+			else
+				warn("[Killaura][dump] ZAP folder not found")
+			end
+		end)
+		pcall(function()
+			local total, combat = 0, 0
+			local rnames = {}
+			for _, d in replicated_storage:GetDescendants() do
+				if d:IsA("RemoteEvent") then
+					total += 1
+					local n = d.Name:lower()
+					if n:find("sword") or n:find("hit") or n:find("damage") or n:find("attack") then
+						combat += 1
+						if #rnames < 25 then
+							rnames[#rnames + 1] = d.Name
+						end
+					end
+				end
+			end
+			warn("[Killaura][dump] remotes " .. tostring(total) .. " total, combat-named "
+				.. tostring(combat) .. ": " .. table.concat(rnames, ", "))
+		end)
+		pcall(function()
+			local controllers = remotes.knit and remotes.knit.Controllers
+			if typeof(controllers) ~= "table" then
+				warn("[Killaura][dump] controllers table not accessible")
+				return
+			end
+			local keys = {}
+			for k in pairs(controllers) do
+				keys[#keys + 1] = tostring(k)
+			end
+			table.sort(keys)
+			warn("[Killaura][dump] controllers(" .. tostring(#keys) .. "): " .. table.concat(keys, ", "))
+			for _, cname in keys do
+				local ctrl = controllers[cname]
+				if typeof(ctrl) == "table" then
+					local fns = {}
+					for fk, fv in pairs(ctrl) do
+						if type(fv) == "function" then
+							fns[#fns + 1] = tostring(fk) .. "()"
+						end
+					end
+					table.sort(fns)
+					if #fns > 0 then
+						warn("[Killaura][ctrl] " .. cname .. ": " .. table.concat(fns, ", "))
+					end
+				end
+			end
+		end)
+		warn("[Killaura] copy ALL [dump]/[ctrl] lines here - the real sword-hit sender is in one of them")
+	end
 	local function detect_remote(): any
 		if attack_remote ~= nil then
 			return attack_remote
@@ -299,9 +337,9 @@ return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
 			return found
 		end
 		if not remote_dumped then
-			dump_remote_list()
+			dump_controllers()
 		elseif retry_count % 8 == 0 then
-			warn("[Killaura] attack remote still not found - paste the [remotes] list from above")
+			warn("[Killaura] still no plain remote - paste the [dump]/[ctrl] lines from above")
 		end
 		return nil
 	end
