@@ -7,7 +7,7 @@ local BASE_URL = "https://raw.githubusercontent.com/" .. REPO .. "/" .. BRANCH .
 -- file cache, cold start pulls ~70 files so this keeps restarts fast
 -- bump the V number to force a full refresh, cache also self-expires after 1h
 -- modules + manifest never touch the cache so overwritten files show up instantly
-local CACHE_MARK = "--HV4_FILE_CACHE_V3"
+local CACHE_MARK = "--HV4_FILE_CACHE_V4"
 local CACHE_TTL  = 3600
 local CACHE_DIR  = "harumav4_cache"
 local function log(msg)
