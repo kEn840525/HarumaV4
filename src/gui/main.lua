@@ -2039,12 +2039,20 @@ components = {
 		addbutton.MouseLeave:Connect(function()
 			addbutton.ImageTransparency = 0.3
 		end)
-		addbutton.MouseButton1Click:Connect(function()
-			if not table.find(optionapi.List, addvalue.Text) then
-				optionapi:ChangeValue(addvalue.Text)
-				addvalue.Text = ''
+			addbutton.MouseButton1Click:Connect(function()
+		if addvalue.Text ~= '' then
+			if categorysettings.Profiles then
+				if not categoryapi:GetValue(addvalue.Text) then
+					categoryapi:ChangeValue(addvalue.Text)
+				end
+			else
+				if not table.find(categoryapi.List, addvalue.Text) then
+					categoryapi:ChangeValue(addvalue.Text)
+				end
 			end
-		end)
+		end
+		addvalue.Text = ''
+	end)
 		addvalue.FocusLost:Connect(function(enter)
 			if enter and not table.find(optionapi.List, addvalue.Text) then
 				optionapi:ChangeValue(addvalue.Text)
@@ -5402,7 +5410,6 @@ function mainapi:Load(skipgui, profile)
 		if not guidata then
 			guidata = {Categories = {}}
 			self:CreateNotification('Vape', 'Failed to load GUI settings.', 10, 'alert')
-			savecheck = false
 		end
 
 		if not skipgui then
@@ -5448,7 +5455,6 @@ function mainapi:Load(skipgui, profile)
 		if not savedata then
 			savedata = {Categories = {}, Modules = {}, Legit = {}}
 			self:CreateNotification('Vape', 'Failed to load '..self.Profile..' profile.', 10, 'alert')
-			savecheck = false
 		end
 
 		for i, v in savedata.Categories do
