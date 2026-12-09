@@ -1,442 +1,557 @@
-['Render/FPSBooster']=(function()
-local bb=ar.Rep
-local bc=au
-local bd
-local UIS=game:GetService('UserInputService')
-local Stats=game:GetService('Stats')
-local bw,bx,by,bz={},{},{},{}
-local bK=0
-local bL={ParticleEmitter=true,Trail=true,Beam=true,Smoke=true,Fire=true,Sparkles=true}
-local fog_saved,tex_saved,mesh_saved,res_saved,terrain_saved,eager_saved
-local sky_saved,quality_saved,tech_saved,water_saved,diffuse_saved
-local shadow_soft_saved,wind_saved
-local base_blur,current_blur=70,70
-local applied_tex,applied_mesh,applied_res=-1,-1,-1
-local trailing_tex=nil
-local fps_smoothed=60
-local frame_ms=16.7
-local ping_val=0
-local frames_window,time_window=0,0
-local stats_conn=nil
-local stats_gui,stats_label
-local adaptive_on=true
-local adaptive_last=0
-local local_char=nil
-local focus_conn,lost_conn
-local saved_res_focus=nil
-local sweep_done=false
+--!nocheck
+-- module_fpsbooster v1.0 — FPS 통합 부스터 (렌더·클라 그래픽만 조작, 게임 로직 무손상, 전부 복원)
+return function(deps)
+	local helpers = deps.helpers
+	local profiler = deps.profiler
+	local env = deps.env
+	local services = deps.services
+	local notify = deps.notify
+	local config = deps.config
+	local store = deps.store
+	local wallcheck = deps.wallcheck
+	local entity = deps.entity
+	local remotes = deps.remotes
+	local hotbar = deps.hotbar
+	local prediction = deps.prediction
+	local draw = deps.draw
+	local guidraw = deps.guidraw
+	local icons = deps.icons
+	local core = deps.core
+	local module_fpsbooster = (function()
+		local Players = game:GetService("Players")
+		local RunService = game:GetService("RunService")
+		local UIS = game:GetService("UserInputService")
+		local Stats = game:GetService("Stats")
+		local Lighting = game:GetService("Lighting")
+		local RS = game:GetService("ReplicatedStorage")
+		local W = workspace
+		local LP = Players.LocalPlayer
 
-local function Override(o,p,v)
-    local c=by[o]
-    if not c then c={} by[o]=c o.Destroying:Once(function() by[o]=nil end) end
-    if c[p]==nil then c[p]=o[p] end
-    o[p]=v
+		local FX_OFF = { ParticleEmitter = true, Trail = true, Beam = true, Smoke = true, Fire = true, Sparkles = true }
+
+		local S = {
+			enabled = false, gen = 0,
+			overrides = {}, conns = {}, charConns = {}, pinKeys = {},
+			settingsOK = nil, localChar = nil,
+			baseBlur = 70, appliedTex = -1, appliedMesh = -1, appliedRes = -1, texTrail = nil,
+			fpscapSaved = nil, fogSaved = nil, skySaved = nil, waterSaved = nil,
+			qualitySaved = nil, terrainSaved = nil, eagerSaved = nil, netLagSaved = nil,
+			diffuseSaved = nil, shadowSoftSaved = nil, windSaved = nil,
+			savedTex = nil, savedMesh = nil, savedRes = nil,
+			focusedResSaved = nil, windowFocused = true,
+			fpsSmoothed = 60, frameMs = 16.7, pingVal = 0, framesWin = 0, timeWin = 0,
+			statsGui = nil, statsLabel = nil,
+			adaptiveOn = true, adaptiveLast = 0, statsOn = true,
+			itemNames = nil, hbConn = nil,
+		}
+
+		return function(Advance: any, handle: ModuleHandle)
+			local modName = "FPSBooster"
+			pcall(function() if handle.Name then modName = tostring(handle.Name) end end)
+
+			local blurOpt = handle:CreateSlider({
+				Name = "Blur intensity", Min = 0, Max = 100, Default = 70, Decimal = 0,
+				Tooltip = "텍스처+메시+해상도 블러. 드래그 즉시(해상도), 텍스처는 0.25s 지연. 0=선명, 100=엔진 최대",
+			})
+			local adaptiveOpt = handle:CreateToggle({
+				Name = "Adaptive quality", Default = true,
+				Tooltip = "55fps 미만 → 해상도 자동 하향(하한 0.4), 140fps 이상 → 상향(상한 1.0). 쿨다운 1.5s",
+			})
+			local statsOpt = handle:CreateToggle({
+				Name = "Stats overlay", Default = true,
+				Tooltip = "FPS/프레임시간/핑 오버레이",
+			})
+
+			-- ═══ 공용 ═══
+			local function nmsg(kind, msg)
+				if notify and notify[kind] then pcall(notify[kind], notify, modName, msg) end
+			end
+			local function readSlider(t)
+				local ok, v = pcall(function() return t.Value end)
+				if ok and type(v) == "number" then return v end
+				return nil
+			end
+			local function readToggle(t)
+				local ok, v = pcall(function() return t.Enabled end)
+				if ok and v ~= nil then return v end
+				local ok2, v2 = pcall(function() return t.Value end)
+				if ok2 then return v2 end
+				return nil
+			end
+			local function override(o, prop, v)
+				local c = S.overrides[o]
+				if not c then
+					c = {}
+					S.overrides[o] = c
+					pcall(function()
+						o.Destroying:Once(function() S.overrides[o] = nil end)
+					end)
+				end
+				if c[prop] == nil then c[prop] = o[prop] end
+				o[prop] = v
+			end
+			local function pin(o, prop, v)
+				override(o, prop, v)
+				S.pinKeys[o] = S.pinKeys[o] or {}
+				if S.pinKeys[o][prop] then return end
+				S.pinKeys[o][prop] = true
+				table.insert(S.conns, o:GetPropertyChangedSignal(prop):Connect(function()
+					if S.enabled and o[prop] ~= v and S.overrides[o] and S.overrides[o][prop] ~= nil then
+						S.overrides[o][prop] = o[prop]
+						o[prop] = v
+					end
+				end))
+			end
+
+			-- ═══ 아이템 판별 (item-meta 실측 기반 — 실패 시 숨기지 않음) ═══
+			local function getItemNames()
+				if S.itemNames ~= nil then return S.itemNames end
+				local set = {}
+				local ok = pcall(function()
+					local meta = require(RS.TS.item["item-meta"])
+					local t = debug.getupvalue(meta.getItemMeta, 1)
+					for k in pairs(t) do set[tostring(k)] = true end
+				end)
+				if ok and next(set) ~= nil then
+					S.itemNames = set
+				else
+					S.itemNames = false
+				end
+				return S.itemNames
+			end
+			local function isGameItem(name)
+				local set = getItemNames()
+				if set == false then return true end
+				return set[name] == true
+			end
+
+			-- ═══ 스캔/스윕 (workspace 전역 — PostEffect·Atmosphere·Clouds 포함) ═══
+			local function scan(o)
+				if S.localChar and o:IsDescendantOf(S.localChar) then return end
+				if FX_OFF[o.ClassName] and not (o.Parent and o.Parent.Name == "ProjectileTargeting") then
+					override(o, "Enabled", false)
+				end
+				if o:IsA("Light") then
+					override(o, "Enabled", false)
+				elseif o:IsA("BasePart") and o.Reflectance > 0 then
+					override(o, "Reflectance", 0)
+				elseif o:IsA("SurfaceAppearance") then
+					override(o, "Enabled", false)
+				elseif o:IsA("Clouds") then
+					override(o, "Enabled", false)
+				elseif o:IsA("PostEffect") then
+					override(o, "Enabled", false)
+				elseif o:IsA("Atmosphere") then
+					override(o, "Density", 0)
+				end
+			end
+			local function sweep(gen)
+				local t = os.clock()
+				local q = { W }
+				repeat
+					local o = table.remove(q)
+					for _, ch in ipairs(o:GetChildren()) do
+						scan(ch)
+						table.insert(q, ch)
+						if os.clock() - t > 0.002 then
+							task.wait()
+							if S.gen ~= gen then return end
+							t = os.clock()
+						end
+					end
+				until #q == 0
+				if S.gen == gen then
+					pcall(function() collectgarbage("collect") end)
+				end
+			end
+
+			-- ═══ 타 플레이어 코스메틱 숨김 (아이템·방어구·백팩 보존) ═══
+			local function stripAccessory(c)
+				if not (c and c:IsA("Accessory")) then return end
+				if isGameItem(c.Name) then return end
+				if c:GetAttribute("ArmorSlot") or c:GetAttribute("IsBackpack") or c:GetAttribute("NoArmorHide") then return end
+				for _, s in ipairs(c:GetDescendants()) do
+					if s:IsA("BasePart") then override(s, "LocalTransparencyModifier", 1) end
+				end
+			end
+			local function watchCharacter(char)
+				if not char or S.charConns[char] then return end
+				for _, c in ipairs(char:GetChildren()) do stripAccessory(c) end
+				S.charConns[char] = char.ChildAdded:Connect(function(c)
+					task.defer(function()
+						if S.enabled and c.Parent == char then stripAccessory(c) end
+					end)
+				end)
+				pcall(function()
+					char.Destroying:Once(function() S.charConns[char] = nil end)
+				end)
+			end
+			local function unwatchCharacter(char)
+				local conn = S.charConns[char]
+				if conn then
+					pcall(function() conn:Disconnect() end)
+					S.charConns[char] = nil
+				end
+			end
+			local function followPlayer(plr)
+				if plr == LP then return end
+				table.insert(S.conns, plr.CharacterAdded:Connect(function(c) watchCharacter(c) end))
+				table.insert(S.conns, plr.CharacterRemoving:Connect(unwatchCharacter))
+				if plr.Character then watchCharacter(plr.Character) end
+			end
+
+			-- ═══ settings() 래퍼 (미지원 실행기 안전 모드) ═══
+			local function probeSettings()
+				if S.settingsOK ~= nil then return S.settingsOK end
+				local ok = pcall(function() return settings().Rendering.ResolutionScale end)
+				S.settingsOK = ok
+				if not ok then nmsg("warn", "settings() 미지원 — 해상도/텍스처/품질 최적화 스킵") end
+				return S.settingsOK
+			end
+			local function applyResOnly(v)
+				if not S.settingsOK then return end
+				local res = math.floor((1.0 - (v / 100) * 0.6) * 20 + 0.5) / 20
+				if res ~= S.appliedRes then
+					local ok = pcall(function() settings().Rendering.ResolutionScale = res end)
+					if ok then S.appliedRes = res end
+				end
+			end
+			local function applyTextureOnly(v)
+				if not S.settingsOK then return end
+				local tex = math.floor(3 * (1 - v / 100) + 0.5)
+				if tex < 0 then tex = 0 elseif tex > 3 then tex = 3 end
+				if tex ~= S.appliedTex then
+					local ok = pcall(function() settings().Rendering.TextureQuality = tex end)
+					if ok then S.appliedTex = tex end
+				end
+				if tex ~= S.appliedMesh then
+					local ok2 = pcall(function() settings().Rendering.MeshLOD = tex end)
+					if ok2 then S.appliedMesh = tex end
+				end
+			end
+			local function setBlur(v)
+				applyResOnly(v)
+				if S.texTrail then pcall(function() task.cancel(S.texTrail) end) end
+				S.texTrail = task.delay(0.25, function()
+					S.texTrail = nil
+					applyTextureOnly(v)
+				end)
+			end
+
+			-- ═══ FPS 캡 ═══
+			local function applyFpsCap(on)
+				if not setfpscap then
+					if on then nmsg("warn", "setfpscap 미지원 — 외부 unlocker 필요") end
+					return
+				end
+				if on then
+					local orig = 240
+					if getfpscap then
+						local ok, r = pcall(getfpscap)
+						if ok and type(r) == "number" and r > 0 then orig = r end
+					end
+					S.fpscapSaved = orig
+					pcall(setfpscap, 9999)
+				else
+					pcall(setfpscap, S.fpscapSaved or 240)
+					S.fpscapSaved = nil
+				end
+			end
+
+			-- ═══ 안개 제거 (FogEnd=0 돎 제거 — 엔진 기본값 방식) ═══
+			local function applyFog(on)
+				if on then
+					if not S.fogSaved then
+						S.fogSaved = { End = Lighting.FogEnd, Start = Lighting.FogStart }
+					end
+					Lighting.FogEnd = 100000
+					Lighting.FogStart = 0
+				elseif S.fogSaved then
+					Lighting.FogEnd = S.fogSaved.End
+					Lighting.FogStart = S.fogSaved.Start
+					S.fogSaved = nil
+				end
+			end
+
+			-- ═══ 회색 하늘 ═══
+			local function applyGraySky(on)
+				if on then
+					if S.skySaved then return end
+					local sky = Lighting:FindFirstChildOfClass("Sky")
+					S.skySaved = {
+						sky = sky,
+						ambient = Lighting.Ambient,
+						outdoor = Lighting.OutdoorAmbient,
+						props = sky and { CelestialBodiesShown = sky.CelestialBodiesShown, StarCount = sky.StarCount,
+							SunAngularSize = sky.SunAngularSize, MoonAngularSize = sky.MoonAngularSize } or nil,
+					}
+					if sky then
+						pcall(function()
+							sky.CelestialBodiesShown = false
+							sky.StarCount = 0
+							sky.SunAngularSize = 0
+							sky.MoonAngularSize = 0
+						end)
+					end
+					Lighting.Ambient = Color3.fromRGB(100, 100, 100)
+					Lighting.OutdoorAmbient = Color3.fromRGB(100, 100, 100)
+				elseif S.skySaved then
+					if S.skySaved.sky and S.skySaved.sky.Parent and S.skySaved.props then
+						local sk, p = S.skySaved.sky, S.skySaved.props
+						pcall(function()
+							sk.CelestialBodiesShown = p.CelestialBodiesShown
+							sk.StarCount = p.StarCount
+							sk.SunAngularSize = p.SunAngularSize
+							sk.MoonAngularSize = p.MoonAngularSize
+						end)
+					end
+					Lighting.Ambient = S.skySaved.ambient
+					Lighting.OutdoorAmbient = S.skySaved.outdoor
+					S.skySaved = nil
+				end
+			end
+
+			-- ═══ 오버레이/어댑티브 ═══
+			local function buildStats()
+				if S.statsGui then return end
+				local pg = LP:FindFirstChildOfClass("PlayerGui")
+				if not pg then return end
+				local sg = Instance.new("ScreenGui")
+				sg.Name = "FPSBoosterStats"
+				sg.ResetOnSpawn = false
+				sg.DisplayOrder = 100
+				sg.IgnoreGuiInset = true
+				sg.Parent = pg
+				local lbl = Instance.new("TextLabel")
+				lbl.Size = UDim2.fromOffset(300, 20)
+				lbl.Position = UDim2.new(0.5, -150, 0, 6)
+				lbl.BackgroundColor3 = Color3.new(0, 0, 0)
+				lbl.BackgroundTransparency = 0.45
+				lbl.TextColor3 = Color3.fromRGB(180, 255, 180)
+				lbl.TextSize = 13
+				lbl.Font = Enum.Font.Code
+				lbl.Text = "FPS ---"
+				lbl.Parent = sg
+				local c = Instance.new("UICorner")
+				c.CornerRadius = UDim.new(0, 4)
+				c.Parent = lbl
+				S.statsGui = sg
+				S.statsLabel = lbl
+			end
+			local function destroyStats()
+				if S.statsGui then pcall(function() S.statsGui:Destroy() end) end
+				S.statsGui = nil
+				S.statsLabel = nil
+			end
+			local function tryAdaptive(now)
+				if not (S.enabled and S.adaptiveOn and S.settingsOK) then return end
+				if not S.windowFocused then return end
+				if now - S.adaptiveLast < 1.5 then return end
+				if S.fpsSmoothed < 55 and S.appliedRes > 0.4 then
+					S.adaptiveLast = now
+					local newRes = math.max(0.4, S.appliedRes - 0.05)
+					local ok = pcall(function() settings().Rendering.ResolutionScale = newRes end)
+					if ok then S.appliedRes = newRes end
+				elseif S.fpsSmoothed > 140 and S.appliedRes < 1.0 and S.appliedRes > 0 then
+					S.adaptiveLast = now
+					local newRes = math.min(1.0, S.appliedRes + 0.03)
+					local ok = pcall(function() settings().Rendering.ResolutionScale = newRes end)
+					if ok then S.appliedRes = newRes end
+				end
+			end
+
+			-- ═══ 포커스 (창 비활성 시 저전력, 복귀 복원) ═══
+			local function onFocusLost()
+				if not S.enabled then return end
+				S.windowFocused = false
+				if S.settingsOK and S.appliedRes > 0 then
+					S.focusedResSaved = S.appliedRes
+					pcall(function() settings().Rendering.ResolutionScale = 0.1 end)
+				end
+			end
+			local function onFocusGained()
+				if not S.enabled then return end
+				S.windowFocused = true
+				if S.focusedResSaved and S.settingsOK then
+					pcall(function() settings().Rendering.ResolutionScale = S.focusedResSaved end)
+					S.appliedRes = S.focusedResSaved
+					S.focusedResSaved = nil
+				end
+			end
+
+			-- ═══ 메인 루프 (옵션 폴링 + FPS 집계) ═══
+			local function startLoop()
+				if S.hbConn then return end
+				buildStats()
+				S.hbConn = RunService.Heartbeat:Connect(function(dt)
+					local bv = readSlider(blurOpt)
+					if bv and bv ~= S.baseBlur then
+						S.baseBlur = bv
+						setBlur(bv)
+					end
+					local av = readToggle(adaptiveOpt)
+					if av ~= nil then S.adaptiveOn = av end
+					local sv = readToggle(statsOpt)
+					if sv ~= nil and sv ~= S.statsOn then
+						S.statsOn = sv
+						if S.statsGui then S.statsGui.Enabled = sv end
+					end
+					S.framesWin += 1
+					S.timeWin += dt
+					if S.timeWin >= 0.5 then
+						local newFps = S.framesWin / S.timeWin
+						S.fpsSmoothed = S.fpsSmoothed * 0.7 + newFps * 0.3
+						S.frameMs = (S.timeWin / S.framesWin) * 1000
+						S.framesWin = 0
+						S.timeWin = 0
+						pcall(function()
+							local item = Stats.Network.ServerStatsItem["Data Ping"]
+							if item then S.pingVal = item:GetValue() end
+						end)
+						if S.statsOn and not S.statsGui then buildStats() end
+						if S.statsLabel then
+							S.statsLabel.Text = string.format("FPS %d | %.1fms | Ping %dms",
+								math.floor(S.fpsSmoothed), S.frameMs, math.floor(S.pingVal))
+						end
+						tryAdaptive(os.clock())
+					end
+				end)
+			end
+
+			-- ═══ 적용/복원 ═══
+			local function applyAll()
+				S.enabled = true
+				S.gen += 1
+				local gen = S.gen
+				S.localChar = LP.Character
+				table.insert(S.conns, LP.CharacterAdded:Connect(function(c) S.localChar = c end))
+				table.insert(S.conns, LP.CharacterRemoving:Connect(function() S.localChar = nil end))
+				probeSettings()
+				if S.settingsOK then
+					pcall(function()
+						S.savedTex = settings().Rendering.TextureQuality
+						S.savedMesh = settings().Rendering.MeshLOD
+						S.savedRes = settings().Rendering.ResolutionScale
+					end)
+				end
+				applyFpsCap(true)
+				applyFog(true)
+				applyGraySky(true)
+				pin(Lighting, "GlobalShadows", false)
+				pin(Lighting, "EnvironmentSpecularScale", 0)
+				pcall(function() S.diffuseSaved = Lighting.EnvironmentDiffuseScale Lighting.EnvironmentDiffuseScale = 0 end)
+				pcall(function() S.shadowSoftSaved = Lighting.ShadowSoftness Lighting.ShadowSoftness = 0 end)
+				pcall(function() S.windSaved = W.GlobalWind W.GlobalWind = Vector3.zero end)
+				if S.settingsOK then
+					pcall(function()
+						S.qualitySaved = settings().Rendering.QualityLevel
+						settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+					end)
+					pcall(function()
+						S.terrainSaved = settings().Rendering.TerrainQuality
+						settings().Rendering.TerrainQuality = 0
+					end)
+					pcall(function()
+						S.eagerSaved = settings().Rendering.EagerBulkExecution
+						settings().Rendering.EagerBulkExecution = true
+					end)
+					pcall(function()
+						S.netLagSaved = settings().Network.IncomingReplicationLag
+						settings().Network.IncomingReplicationLag = 0
+					end)
+				end
+				local T = W:FindFirstChildOfClass("Terrain")
+				if T then
+					S.waterSaved = { Size = T.WaterWaveSize, Speed = T.WaterWaveSpeed,
+						Ref = T.WaterReflectance, Trans = T.WaterTransparency }
+					T.WaterWaveSize = 0
+					T.WaterWaveSpeed = 0
+					T.WaterReflectance = 0
+					T.WaterTransparency = 1
+				end
+				for _, ch in ipairs(Lighting:GetChildren()) do scan(ch) end
+				table.insert(S.conns, Lighting.ChildAdded:Connect(function(c)
+					task.defer(function() if S.enabled then scan(c) end end)
+				end))
+				table.insert(S.conns, W.DescendantAdded:Connect(scan))
+				table.insert(S.conns, Players.PlayerAdded:Connect(followPlayer))
+				for _, plr in ipairs(Players:GetPlayers()) do followPlayer(plr) end
+				table.insert(S.conns, UIS.WindowFocused:Connect(onFocusGained))
+				table.insert(S.conns, UIS.WindowFocusReleased:Connect(onFocusLost))
+				S.baseBlur = readSlider(blurOpt) or S.baseBlur
+				applyResOnly(S.baseBlur)
+				applyTextureOnly(S.baseBlur)
+				startLoop()
+				task.defer(function()
+					if S.gen ~= gen then return end
+					task.spawn(sweep, gen)
+				end)
+				nmsg("info", "ON — FPS 최적화 적용")
+			end
+			local function restoreAll()
+				S.enabled = false
+				S.gen += 1
+				for _, c in ipairs(S.conns) do pcall(function() c:Disconnect() end) end
+				table.clear(S.conns)
+				for _, conn in pairs(S.charConns) do pcall(function() conn:Disconnect() end) end
+				table.clear(S.charConns)
+				table.clear(S.pinKeys)
+				if S.focusedResSaved and S.settingsOK then
+					pcall(function() settings().Rendering.ResolutionScale = S.focusedResSaved end)
+					S.focusedResSaved = nil
+				end
+				for o, props in pairs(S.overrides) do
+					if o.Parent then
+						for prop, v in pairs(props) do
+							pcall(function() o[prop] = v end)
+						end
+					end
+				end
+				table.clear(S.overrides)
+				local T = W:FindFirstChildOfClass("Terrain")
+				if T and S.waterSaved then
+					pcall(function()
+						T.WaterWaveSize = S.waterSaved.Size
+						T.WaterWaveSpeed = S.waterSaved.Speed
+						T.WaterReflectance = S.waterSaved.Ref
+						T.WaterTransparency = S.waterSaved.Trans
+					end)
+					S.waterSaved = nil
+				end
+				if S.settingsOK then
+					pcall(function()
+						if S.savedTex ~= nil then settings().Rendering.TextureQuality = S.savedTex end
+						if S.savedMesh ~= nil then settings().Rendering.MeshLOD = S.savedMesh end
+						if S.savedRes ~= nil then settings().Rendering.ResolutionScale = S.savedRes end
+						if S.qualitySaved ~= nil then settings().Rendering.QualityLevel = S.qualitySaved end
+						if S.terrainSaved ~= nil then settings().Rendering.TerrainQuality = S.terrainSaved end
+						if S.eagerSaved ~= nil then settings().Rendering.EagerBulkExecution = S.eagerSaved end
+						if S.netLagSaved ~= nil then settings().Network.IncomingReplicationLag = S.netLagSaved end
+					end)
+				end
+				S.savedTex = nil S.savedMesh = nil S.savedRes = nil
+				S.qualitySaved = nil S.terrainSaved = nil S.eagerSaved = nil S.netLagSaved = nil
+				S.appliedTex = -1 S.appliedMesh = -1 S.appliedRes = -1
+				if S.texTrail then pcall(function() task.cancel(S.texTrail) end) S.texTrail = nil end
+				pcall(function()
+					if S.diffuseSaved ~= nil then Lighting.EnvironmentDiffuseScale = S.diffuseSaved end
+					if S.shadowSoftSaved ~= nil then Lighting.ShadowSoftness = S.shadowSoftSaved end
+				end)
+				S.diffuseSaved = nil S.shadowSoftSaved = nil
+				pcall(function() if S.windSaved then W.GlobalWind = S.windSaved end end)
+				S.windSaved = nil
+				applyFpsCap(false)
+				applyFog(false)
+				applyGraySky(false)
+				if S.hbConn then S.hbConn:Disconnect() S.hbConn = nil end
+				destroyStats()
+				nmsg("info", "OFF — 원본 그래픽 복원")
+			end
+
+			return function(enabled)
+				if enabled then applyAll() else restoreAll() end
+			end
+		end
+	end)()
+	return module_fpsbooster
 end
-
-local function Pin(o,p,v)
-    if by[o] and by[o][p]~=nil then return end
-    Override(o,p,v)
-    bd:Clean(o:GetPropertyChangedSignal(p):Connect(function()
-        if o[p]~=v and by[o] then by[o][p]=o[p] o[p]=v end
-    end))
-end
-
-local function Scan(o)
-    if local_char and o:IsDescendantOf(local_char) then return end
-    if bL[o.ClassName] and not (o.Parent and o.Parent.Name=='ProjectileTargeting') then
-        Override(o,'Enabled',false)
-    end
-    if o:IsA('Light') then Override(o,'Enabled',false)
-    elseif o:IsA('BasePart') and o.Reflectance>0 then Override(o,'Reflectance',0)
-    elseif o:IsA('SurfaceAppearance') then Override(o,'Enabled',false) end
-end
-
-local function Sweep(gen)
-    local t=os.clock()
-    local q={w}
-    repeat
-        local o=table.remove(q)
-        for _,ch in o:GetChildren() do
-            Scan(ch)
-            table.insert(q,ch)
-            if os.clock()-t>0.002 then
-                task.wait()
-                if bK~=gen then return end
-                t=os.clock()
-            end
-        end
-    until #q==0
-    if bK==gen then
-        sweep_done=true
-        pcall(function() collectgarbage('collect') end)
-    end
-end
-
-local function StripEffect(o)
-    if bz[o]~=nil or table.find(bb.Ui.Roots,o) then return end
-    if o:IsA('PostEffect') then bz[o]=o.Enabled o.Enabled=false
-    elseif o:IsA('Atmosphere') then bz[o]=o.Density o.Density=0 end
-end
-
-local function Strip(_,p,c)
-    if p and c:IsA('Accessory') and not aY.Instances.Items[c.Name]
-        and not c:GetAttribute('ArmorSlot') and not c:GetAttribute('IsBackpack')
-        and not c:GetAttribute('NoArmorHide') then
-        for _,s in c:GetDescendants() do
-            if s:IsA('BasePart') then Override(s,'LocalTransparencyModifier',1) end
-        end
-    end
-end
-
-local function Watch(m,p)
-    if bx[m] then return end
-    for _,c in m:GetChildren() do Strip(m,p,c) end
-    bx[m]=m.ChildAdded:Connect(function(c)
-        task.defer(function() if bd.Enabled and c.Parent==m then Strip(m,p,c) end end)
-    end)
-end
-
-local function Unwatch(m)
-    if bx[m] then bx[m]:Disconnect() bx[m]=nil end
-    for k,v in bw do if v==m then bw[k]=nil end end
-end
-
-local function Follow(plr)
-    if plr==M.LocalPlayer then return end
-    bd:Clean(plr.CharacterAdded:Connect(function(c) Watch(c,true) end))
-    bd:Clean(plr.CharacterRemoving:Connect(Unwatch))
-    if plr.Character then Watch(plr.Character,true) end
-end
-
-local function applyResOnly(v)
-    local res=math.floor((1.0-(v/100)*0.6)*20+0.5)/20
-    if res~=applied_res then
-        pcall(function() settings().Rendering.ResolutionScale=res end)
-        applied_res=res
-    end
-end
-
-local function applyTextureOnly(v)
-    local t=v/100
-    local tex=math.floor(3*(1-t)+0.5)
-    if tex<0 then tex=0 end if tex>3 then tex=3 end
-    if tex~=applied_tex then
-        pcall(function() settings().Rendering.TextureQuality=tex end)
-        applied_tex=tex
-    end
-    if tex~=applied_mesh then
-        pcall(function() settings().Rendering.MeshLOD=tex end)
-        applied_mesh=tex
-    end
-end
-
-local function setBlur(v)
-    local stepped=math.floor(v/5+0.5)*5
-    applyResOnly(stepped)
-    if trailing_tex then pcall(function() task.cancel(trailing_tex) end) end
-    trailing_tex=task.delay(0.25,function()
-        applyTextureOnly(stepped)
-        trailing_tex=nil
-    end)
-end
-
-local function restoreBlur()
-    if trailing_tex then pcall(function() task.cancel(trailing_tex) end) trailing_tex=nil end
-    pcall(function()
-        if tex_saved then settings().Rendering.TextureQuality=tex_saved end
-        if mesh_saved then settings().Rendering.MeshLOD=mesh_saved end
-        if res_saved then settings().Rendering.ResolutionScale=res_saved end
-    end)
-    tex_saved=nil mesh_saved=nil res_saved=nil
-    applied_tex=-1 applied_mesh=-1 applied_res=-1
-end
-
-local function onFocusLost()
-    if not bd or not bd.Enabled then return end
-    saved_res_focus=applied_res
-    pcall(function() settings().Rendering.ResolutionScale=0.1 end)
-end
-
-local function onFocusGained()
-    if not bd or not bd.Enabled then return end
-    if saved_res_focus then
-        pcall(function() settings().Rendering.ResolutionScale=saved_res_focus end)
-        applied_res=saved_res_focus
-        saved_res_focus=nil
-    end
-end
-
-local function buildStats()
-    if stats_gui then return end
-    local pg=M.LocalPlayer:FindFirstChildOfClass('PlayerGui')
-    if not pg then return end
-    local sg=Instance.new('ScreenGui')
-    sg.Name='FPSBoosterStats' sg.ResetOnSpawn=false sg.DisplayOrder=100 sg.IgnoreGuiInset=true
-    sg.Parent=pg
-    local lbl=Instance.new('TextLabel')
-    lbl.Size=UDim2.fromOffset(320,20)
-    lbl.Position=UDim2.new(0.5,-160,0,6)
-    lbl.BackgroundColor3=Color3.new(0,0,0) lbl.BackgroundTransparency=0.45
-    lbl.TextColor3=Color3.fromRGB(180,255,180)
-    lbl.TextSize=13 lbl.Font=Enum.Font.Code
-    lbl.Text='FPS ---'
-    lbl.Parent=sg
-    local c=Instance.new('UICorner') c.CornerRadius=UDim.new(0,4) c.Parent=lbl
-    stats_gui=sg stats_label=lbl
-end
-
-local function destroyStats()
-    if stats_gui then pcall(function() stats_gui:Destroy() end) end
-    stats_gui=nil stats_label=nil
-end
-
-local function tryAdaptive()
-    if not adaptive_on then return end
-    if not bd or not bd.Enabled then return end
-    local now=os.clock()
-    if now-adaptive_last<1.5 then return end
-    if fps_smoothed<55 and applied_res>0.45 then
-        adaptive_last=now
-        local new_res=math.max(0.4,applied_res-0.05)
-        pcall(function() settings().Rendering.ResolutionScale=new_res end)
-        applied_res=new_res
-    elseif fps_smoothed>140 and applied_res<1.0 then
-        adaptive_last=now
-        local new_res=math.min(1.0,applied_res+0.03)
-        pcall(function() settings().Rendering.ResolutionScale=new_res end)
-        applied_res=new_res
-    end
-end
-
-local function startStats()
-    if stats_conn then return end
-    buildStats()
-    stats_conn=game:GetService('RunService').Heartbeat:Connect(function(dt)
-        frames_window+=1 time_window+=dt
-        if time_window>=0.5 then
-            local new_fps=frames_window/time_window
-            fps_smoothed=fps_smoothed*0.7+new_fps*0.3
-            frame_ms=(time_window/frames_window)*1000
-            frames_window=0 time_window=0
-            pcall(function()
-                local item=Stats.Network.ServerStatsItem['Data Ping']
-                if item then ping_val=item:GetValue() end
-            end)
-            if stats_label then
-                stats_label.Text=string.format('FPS %d | %.1fms | Ping %dms',
-                    math.floor(fps_smoothed),frame_ms,math.floor(ping_val))
-            end
-            tryAdaptive()
-        end
-    end)
-end
-
-local function stopStats()
-    if stats_conn then stats_conn:Disconnect() stats_conn=nil end
-    destroyStats()
-end
-
-local function applyFpsCap(on)
-    if not setfpscap then
-        if on and bb.notify and bb.notify.warn then
-            bb.notify.warn('FPSBooster','setfpscap 미지원 — 외부 unlocker 필요')
-        end
-        return
-    end
-    pcall(function() setfpscap(on and 9999 or 240) end)
-end
-
-local function applyFog(on)
-    if on then
-        if not fog_saved then fog_saved={End=M.Lighting.FogEnd,Start=M.Lighting.FogStart} end
-        M.Lighting.FogEnd=0 M.Lighting.FogStart=0
-    elseif fog_saved then
-        M.Lighting.FogEnd=fog_saved.End M.Lighting.FogStart=fog_saved.Start fog_saved=nil
-    end
-end
-
-local function applyGraySky(on)
-    if on then
-        if sky_saved then return end
-        local sky=M.Lighting:FindFirstChildOfClass('Sky')
-        sky_saved={sky=sky,ambient=M.Lighting.Ambient,outdoor=M.Lighting.OutdoorAmbient,
-            props=sky and {CelestialBodiesShown=sky.CelestialBodiesShown,StarCount=sky.StarCount,
-                SunAngularSize=sky.SunAngularSize,MoonAngularSize=sky.MoonAngularSize} or nil}
-        if sky then
-            pcall(function()
-                sky.CelestialBodiesShown=false sky.StarCount=0
-                sky.SunAngularSize=0 sky.MoonAngularSize=0
-            end)
-        end
-        M.Lighting.Ambient=Color3.fromRGB(100,100,100)
-        M.Lighting.OutdoorAmbient=Color3.fromRGB(100,100,100)
-    elseif sky_saved then
-        if sky_saved.sky and sky_saved.sky.Parent and sky_saved.props then
-            local s,p=sky_saved.sky,sky_saved.props
-            pcall(function()
-                s.CelestialBodiesShown=p.CelestialBodiesShown s.StarCount=p.StarCount
-                s.SunAngularSize=p.SunAngularSize s.MoonAngularSize=p.MoonAngularSize
-            end)
-        end
-        M.Lighting.Ambient=sky_saved.ambient M.Lighting.OutdoorAmbient=sky_saved.outdoor
-        sky_saved=nil
-    end
-end
-
-local function applyAll(gen)
-    sweep_done=false
-    local_char=M.LocalPlayer.Character
-    bd:Clean(M.LocalPlayer.CharacterAdded:Connect(function(c) local_char=c end))
-    bd:Clean(M.LocalPlayer.CharacterRemoving:Connect(function() local_char=nil end))
-
-    pcall(function()
-        tex_saved=settings().Rendering.TextureQuality
-        mesh_saved=settings().Rendering.MeshLOD
-        res_saved=settings().Rendering.ResolutionScale
-    end)
-    applyFpsCap(true)
-    applyFog(true)
-    applyGraySky(true)
-    current_blur=base_blur
-    applyResOnly(current_blur)
-    applyTextureOnly(current_blur)
-
-    pcall(function() quality_saved=settings().Rendering.QualityLevel end)
-    pcall(function() settings().Rendering.QualityLevel=Enum.QualityLevel.Level01 end)
-    pcall(function() terrain_saved=settings().Rendering.TerrainQuality settings().Rendering.TerrainQuality=0 end)
-    pcall(function() eager_saved=settings().Rendering.EagerBulkExecution settings().Rendering.EagerBulkExecution=true end)
-    pcall(function() diffuse_saved=M.Lighting.EnvironmentDiffuseScale M.Lighting.EnvironmentDiffuseScale=0 end)
-    pcall(function() shadow_soft_saved=M.Lighting.ShadowSoftness M.Lighting.ShadowSoftness=0 end)
-    pcall(function() wind_saved=w.GlobalWind w.GlobalWind=Vector3.zero end)
-    pcall(function() settings().Network.IncomingReplicationLag=0 end)
-
-    Pin(M.Lighting,'GlobalShadows',false)
-    Pin(M.Lighting,'EnvironmentSpecularScale',0)
-    bd:Clean(M.Lighting:GetPropertyChangedSignal('Technology'):Connect(function()
-        if bd.Enabled and M.Lighting.Technology~=Enum.Technology.Compatibility then
-            pcall(function() M.Lighting.Technology=Enum.Technology.Compatibility end)
-        end
-    end))
-    bd:Clean(M.Lighting:GetPropertyChangedSignal('FogEnd'):Connect(function()
-        if bd.Enabled and M.Lighting.FogEnd~=0 then M.Lighting.FogEnd=0 end
-    end))
-    bd:Clean(M.Lighting:GetPropertyChangedSignal('FogStart'):Connect(function()
-        if bd.Enabled and M.Lighting.FogStart~=0 then M.Lighting.FogStart=0 end
-    end))
-
-    for _,ch in M.Lighting:GetChildren() do StripEffect(ch) end
-    bd:Clean(M.Lighting.ChildAdded:Connect(function(c)
-        task.defer(function() if bd.Enabled then StripEffect(c) end end)
-    end))
-
-    water_saved={Size=w.Terrain.WaterWaveSize,Speed=w.Terrain.WaterWaveSpeed,
-        Reflectance=w.Terrain.WaterReflectance,Transparency=w.Terrain.WaterTransparency}
-    w.Terrain.WaterWaveSize=0 w.Terrain.WaterWaveSpeed=0
-    w.Terrain.WaterReflectance=0 w.Terrain.WaterTransparency=1
-
-    pcall(function() tech_saved=M.Lighting.Technology M.Lighting.Technology=Enum.Technology.Compatibility end)
-
-    bd:Clean(w.DescendantAdded:Connect(Scan))
-    bd:Clean(M.Players.PlayerAdded:Connect(Follow))
-    for _,plr in M.Players:GetPlayers() do Follow(plr) end
-    for _,ent in ay.Entities do
-        if ent.NPC and ent.Character then Watch(ent.Character,false) end
-    end
-
-    if w:FindFirstChild('Clouds') then
-        bw[w.Clouds]=w.Clouds.Parent w.Clouds.Parent=nil
-    end
-
-    startStats()
-    task.defer(function()
-        if bK~=gen then return end
-        task.spawn(Sweep,gen)
-    end)
-
-    focus_conn=UIS.WindowFocused:Connect(onFocusGained)
-    lost_conn=UIS.WindowFocusReleased:Connect(onFocusLost)
-end
-
-local function restoreAll()
-    if focus_conn then focus_conn:Disconnect() focus_conn=nil end
-    if lost_conn then lost_conn:Disconnect() lost_conn=nil end
-    if saved_res_focus then
-        pcall(function() settings().Rendering.ResolutionScale=saved_res_focus end)
-        saved_res_focus=nil
-    end
-    for o,s in bz do
-        if o.Parent then
-            if o:IsA('Atmosphere') then o.Density=s else o.Enabled=s end
-        end
-    end
-    table.clear(bz)
-    for o,c in by do
-        if o.Parent then for k,v in c do o[k]=v end end
-    end
-    table.clear(by)
-    if water_saved then
-        w.Terrain.WaterWaveSize=water_saved.Size w.Terrain.WaterWaveSpeed=water_saved.Speed
-        w.Terrain.WaterReflectance=water_saved.Reflectance w.Terrain.WaterTransparency=water_saved.Transparency
-        water_saved=nil
-    end
-    for _,conn in bx do conn:Disconnect() end
-    table.clear(bx)
-    for o,p in bw do if p.Parent then o.Parent=p end end
-    table.clear(bw)
-    pcall(function()
-        if quality_saved then settings().Rendering.QualityLevel=quality_saved end
-        if terrain_saved then settings().Rendering.TerrainQuality=terrain_saved end
-        if eager_saved~=nil then settings().Rendering.EagerBulkExecution=eager_saved end
-    end)
-    quality_saved=nil terrain_saved=nil eager_saved=nil
-    pcall(function()
-        if diffuse_saved then M.Lighting.EnvironmentDiffuseScale=diffuse_saved end
-        if shadow_soft_saved then M.Lighting.ShadowSoftness=shadow_soft_saved end
-    end)
-    diffuse_saved=nil shadow_soft_saved=nil
-    pcall(function() if wind_saved then w.GlobalWind=wind_saved end end)
-    wind_saved=nil
-    if tech_saved then M.Lighting.Technology=tech_saved tech_saved=nil end
-    applyFpsCap(false)
-    applyFog(false)
-    applyGraySky(false)
-    restoreBlur()
-    stopStats()
-end
-
-bd=bb.Categories.Render:CreateModule{
-    Name='FPSBooster',
-    Function=function(on)
-        bK+=1
-        local gen=bK
-        if on then applyAll(gen) else restoreAll() end
-    end,
-    Tooltip=[[All FPS optimizations in one click.
-Live stats overlay (FPS/frame-ms/ping).
-Auto-throttles when window loses focus.
-Adaptive resolution under load (55fps threshold).
-Game logic (materials, physics, remotes) untouched.]]
-}
-
-bd:CreateSlider{
-    Name='Blur intensity', Min=0, Max=100, Default=70, Decimal=0,
-    Function=function(v)
-        base_blur=v
-        if bd and bd.Enabled then
-            current_blur=v
-            setBlur(v)
-        end
-    end,
-    Tooltip=[[Texture + mesh + resolution blur.
-Drag is instant (resolution only), texture reload deferred 250ms.
-0 = sharp, 100 = engine max (Res 0.4, Tex 0, MeshLOD 0).]]
-}
-
-bd:CreateToggle{
-    Name='Adaptive quality', Default=true,
-    Function=function(v) adaptive_on=v end,
-    Tooltip=[[Adjusts ResolutionScale only (never fights your blur slider).
-Below 55fps → down (floor 0.4). Above 140fps → up (ceiling 1.0).
-1.5s cooldown between changes.]]
-}
-end)(),
