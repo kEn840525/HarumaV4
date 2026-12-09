@@ -14,7 +14,6 @@ return function(deps)
         local UIS = game:GetService("UserInputService")
         local WS = workspace
 
-        -- 자동 상수
         local SERVER_TICK = 0.05
         local LOCK_INIT = 0.275
         local LOCK_MIN = 0.25
@@ -23,26 +22,19 @@ return function(deps)
         local LOCK_DRIFT = 0.003
         local LOCK_GHOST = 0.04
         local LOCK_EDGE = 0.02
-        local MARGIN_MIN = 0.012
-        local MARGIN_CAP = 0.06
-        local RETRY_CAP = 0.12
-        local RETRY_HOLD = 0.18
-        local TRANSIT_WINDOW = 8
         local OUTLIER_GAP = 0.06
         local OUTLIER_MAX = 3
         local ANIM_MIN = 0.11
         local PING_LOCK = 0.09
-        local SWING_GAP = 0.11
-
-        -- ═══ 3연타 상수 ═══
-        local TRIPLE_GAP = 0.001        -- 패킷 간 1ms
+        local TRANSIT_WINDOW = 8
+        local TRIPLE_GAP = 0.001
         local IFRAME_INIT = 0.28
         local IFRAME_MIN = 0.20
         local IFRAME_MAX = 0.40
         local IFRAME_ALPHA = 0.3
         local TRANSIT_INIT = 0.08
         local TRANSIT_ALPHA = 0.2
-        local TICK_SAFETY = 0.003       -- 서버 틱 앞 3ms 조기 발사
+        local TICK_SAFETY = 0.003
 
         return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
             local entity = Advance.entity
@@ -51,19 +43,13 @@ return function(deps)
             local notify = Advance.notify
             if not entity or not store then return nil end
 
-            -- OPTIONS
             local targets = handle:CreateTargets({ Players = true, NPCs = true, Walls = false })
             local swing_range = handle:CreateSlider({ Name = "Swing range", Min = 1, Max = 40, Default = 28, Suffix = "studs" })
             local attack_range = handle:CreateSlider({ Name = "Attack range", Min = 1, Max = 20, Default = 18, Suffix = "studs" })
             local max_angle = handle:CreateSlider({ Name = "Max angle", Min = 1, Max = 360, Default = 360, Suffix = "deg" })
             local hits_setting = handle:CreateSlider({ Name = "Hits per 10s", Min = 30, Max = 37, Default = 36 })
             local airhit = handle:CreateSlider({ Name = "Airhit chance", Min = 0, Max = 100, Default = 100, Suffix = "%" })
-            local triple_mode = handle:CreateDropdown({
-                Name = "Triple mode",
-                Default = "Off",
-                List = { "Off", "Test", "On" },
-                Tooltip = "Test = 3패킷 발사 로그만 | On = 3패킷 데미지 기대",
-            })
+            local triple_mode = handle:CreateDropdown({ Name = "Triple mode", Default = "Off", List = { "Off", "Test", "On" } })
             local limit_items = handle:CreateToggle({ Name = "Limit to items", Default = true })
             local require_mouse = handle:CreateToggle({ Name = "Require mouse down", Default = true })
             local gui_check = handle:CreateToggle({ Name = "GUI check", Default = true })
@@ -73,13 +59,11 @@ return function(deps)
             local ghost_stats = handle:CreateToggle({ Name = "Ghost hit stats", Default = false })
             local triple_debug = handle:CreateToggle({ Name = "Triple debug", Default = false })
 
-            -- STATE
             local gen = 0
             local session_gen = 0
             local session_conns = {}
             local AttackRemote = nil
             local item_meta = nil
-            local tick_cur = 17
             local tick_floor = 17
             local last_send = 0
             local last_anim = 0
@@ -89,7 +73,6 @@ return function(deps)
             local confirm_total = 0
             local sent_total = 0
             local pending = {}
-            local stamp_map = {}
             local LockSends = {}
             local LockStamp = 0
             local LockOffset = nil
@@ -106,44 +89,25 @@ return function(deps)
             local HitDeadline = 0
             local TargetStamps = {}
             local OutlierStreak = 0
-            local RetryAt = 0
-            local RetryUntil = 0
-            local SwingCooldown = 0
-            local LastHit = 0
             local GhostDelay = 0
-            local GhostCount = 0
-            local GhostWindow = 0
-            local GhostStep = 0
-            local GhostHold = 0
             local FrameTime = 1/60
             local FrameStep = 1/60
             local last_heart = os.clock()
             local recent_char = nil
             local hit_rng = Random.new()
 
-            -- ═══ 3연타 상태 ═══
-            local iframe_start = {}           -- [char] = 서버 시각
-            local iframe_samples = {}         -- [char] = {samples}
+            local iframe_start = {}
+            local iframe_samples = {}
             local iframe_length = IFRAME_INIT
             local transit_est = TRANSIT_INIT
-            local triple_pending = {}         -- {target, fire_at, sent_packets}
-            local triple_stats = {
-                attempts = 0,
-                hits_multi = 0,
-                hits_single = 0,
-                iframe_avg = IFRAME_INIT,
-                transit_avg = TRANSIT_INIT,
-            }
-            local triple_last_log = 0
+            local triple_pending = {}
+            local triple_stats = { attempts = 0, hits_multi = 0, iframe_avg = IFRAME_INIT, transit_avg = TRANSIT_INIT }
+            local stats_thread = nil
 
             local function clean(fn) if fn then table.insert(session_conns, fn) end end
             local function run_cleanup()
-                for i = #session_conns, 1, -1 do
-                    pcall(session_conns[i])
-                    session_conns[i] = nil
-                end
+                for i = #session_conns, 1, -1 do pcall(session_conns[i]) session_conns[i] = nil end
             end
-
             local function reset_timing()
                 LockSends = {} LockStamp = 0 LockOffset = nil LockSearch = true
                 LockSpace = LOCK_INIT LockTarget = 0 LockSent = 0
@@ -151,29 +115,25 @@ return function(deps)
                 TransitSamples = {} TransitRecent = {}
                 TransitMin = nil ConfirmMin = nil HitDeadline = 0
                 TargetStamps = {} OutlierStreak = 0
-                RetryAt = 0 RetryUntil = 0
-                GhostDelay = 0 GhostCount = 0 GhostWindow = 0 GhostStep = 0 GhostHold = 0
-                SwingCooldown = 0 LastHit = 0
+                GhostDelay = 0
                 confirm_streak = 0 ghost_total = 0 confirm_total = 0 sent_total = 0
-                pending = {} stamp_map = {}
+                pending = {}
                 iframe_start = {} iframe_samples = {}
                 iframe_length = IFRAME_INIT
                 transit_est = TRANSIT_INIT
                 triple_pending = {}
-                triple_stats = { attempts = 0, hits_multi = 0, hits_single = 0,
-                    iframe_avg = IFRAME_INIT, transit_avg = TRANSIT_INIT }
+                triple_stats = { attempts = 0, hits_multi = 0, iframe_avg = IFRAME_INIT, transit_avg = TRANSIT_INIT }
             end
 
-            -- ═══ REMOTE / META ═══
             local function resolve_remote()
                 if AttackRemote then return AttackRemote end
-                local ok, r = pcall(function()
+                pcall(function()
                     if remotes.handler then
                         local sw = remotes.handler:Get("SwordHit")
-                        return sw and sw.Remote
+                        if sw and sw.Remote then AttackRemote = sw.Remote end
                     end
                 end)
-                if ok and r then AttackRemote = r return r end
+                if AttackRemote then return AttackRemote end
                 pcall(function()
                     local g = getgenv and getgenv()
                     if g and g.bedwars and g.bedwars.Handler then
@@ -183,17 +143,12 @@ return function(deps)
                 end)
                 return AttackRemote
             end
-
             local function resolve_meta()
-                if item_meta ~= nil then return item_meta end
-                pcall(function()
-                    local m = remotes.item_meta
-                    if m then item_meta = m end
-                end)
+                if item_meta then return item_meta end
+                pcall(function() if remotes.item_meta then item_meta = remotes.item_meta end end)
                 return item_meta
             end
 
-            -- ═══ TARGET SCAN ═══
             local function scan_targets()
                 local origin = entity.local_entity and entity.local_entity.root_position
                 if not origin then return {} end
@@ -215,14 +170,13 @@ return function(deps)
             local function angle_ok(target, root)
                 if max_angle.Value >= 360 then return true end
                 local cam = WS.CurrentCamera
-                if not cam or not root or not target.root_position then return true end
+                if not cam or not root then return true end
                 local look = cam.CFrame.LookVector * Vector3.new(1,0,1)
                 local to = (target.root_position - root) * Vector3.new(1,0,1)
                 if look.Magnitude < 0.001 or to.Magnitude < 0.001 then return true end
                 return math.acos(math.clamp(look.Unit:Dot(to.Unit), -1, 1)) <= math.rad(max_angle.Value) / 2
             end
 
-            -- ═══ SWING HOOK ═══
             local old_swing = nil
             local hook_ref = nil
             local function install_swing_hook()
@@ -240,63 +194,43 @@ return function(deps)
                     return old_swing(self, meta, charged, config)
                 end
                 sc.playSwordEffect = hook_ref
-                clean(function()
-                    if sc.playSwordEffect == hook_ref then sc.playSwordEffect = old_swing end
-                end)
+                clean(function() if sc.playSwordEffect == hook_ref then sc.playSwordEffect = old_swing end end)
             end
 
-            -- ═══ 3연타: iframe 감지 ═══
-            local function detect_iframe(target_char)
-                local stamp = target_char:GetAttribute("LastDamageTakenTime")
+            local function detect_iframe(char)
+                local stamp = char:GetAttribute("LastDamageTakenTime")
                 if type(stamp) ~= "number" or stamp ~= stamp then return nil end
-                local prev = iframe_start[target_char]
+                local prev = iframe_start[char]
                 if prev and stamp <= prev then return nil end
-
-                -- 학습: 이전 히트와의 간격
                 if prev then
                     local gap = stamp - prev
                     if gap >= IFRAME_MIN and gap <= IFRAME_MAX then
-                        local samples = iframe_samples[target_char]
-                        if not samples then samples = {} iframe_samples[target_char] = samples end
-                        table.insert(samples, gap)
-                        if #samples > 6 then table.remove(samples, 1) end
-                        -- 전체 평균 EMA
+                        local s = iframe_samples[char]
+                        if not s then s = {} iframe_samples[char] = s end
+                        table.insert(s, gap)
+                        if #s > 6 then table.remove(s, 1) end
                         local avg = 0
-                        for _, s in ipairs(samples) do avg = avg + s end
-                        avg = avg / #samples
-                        iframe_length = iframe_length * (1 - IFRAME_ALPHA) + avg * IFRAME_ALPHA
+                        for _, v in ipairs(s) do avg = avg + v end
+                        iframe_length = iframe_length * (1 - IFRAME_ALPHA) + (avg / #s) * IFRAME_ALPHA
                     end
                 end
-
-                iframe_start[target_char] = stamp
+                iframe_start[char] = stamp
                 return stamp
             end
 
-            -- ═══ 3연타: 발사 시점 예측 ═══
-            local function predict_fire_at(target_char)
-                local s = iframe_start[target_char]
+            local function predict_fire_at(char)
+                local s = iframe_start[char]
                 if not s then return nil end
-                local iframe_end = s + iframe_length
                 local now_srv = WS:GetServerTimeNow()
-
-                -- 다음 서버 틱 경계
+                local iframe_end = s + iframe_length
                 local elapsed = now_srv - iframe_end
-                local next_tick_offset = SERVER_TICK - (elapsed % SERVER_TICK)
-                local next_tick_srv = now_srv + next_tick_offset
-
-                -- 발사 시점 = 다음 틱 - transit + safety
-                local fire_at = next_tick_srv - transit_est + TICK_SAFETY
-
-                -- 이미 지났으면 다음 틱
-                if fire_at < now_srv then
-                    fire_at += SERVER_TICK
-                end
-
-                return fire_at, iframe_end
+                local next_off = SERVER_TICK - (elapsed % SERVER_TICK)
+                local fire_at = now_srv + next_off - transit_est + TICK_SAFETY
+                if fire_at < now_srv then fire_at += SERVER_TICK end
+                return fire_at
             end
 
-            -- ═══ 3연타: 패킷 발사 ═══
-            local function fire_triple(target, tool, meta)
+            local function fire_triple(target, tool)
                 local remote = resolve_remote()
                 if not remote then return false end
                 local lp = entity.local_entity
@@ -307,12 +241,11 @@ return function(deps)
                 local dir = d.Magnitude > 0.001 and d.Unit or Vector3.new(0, -1, 0)
                 local now_srv = WS:GetServerTimeNow()
                 local char = target.character
-
                 triple_stats.attempts += 1
-
-                local function fire_one(idx)
-                    local ratio = (idx - 1) * 0.5
-                    local delta = (idx - 1) * 0.5
+                local sent = 0
+                for i = 1, 3 do
+                    local ratio = (i - 1) * 0.5
+                    local delta = (i - 1) * 0.5
                     local payload = {
                         weapon = tool,
                         chargedAttack = { chargeRatio = ratio },
@@ -325,64 +258,38 @@ return function(deps)
                         },
                     }
                     local ok = pcall(function()
-                        if remote.SendToServer then
-                            remote:SendToServer(payload)
-                        else
-                            remote:FireServer(payload)
-                        end
+                        if remote.SendToServer then remote:SendToServer(payload)
+                        else remote:FireServer(payload) end
                     end)
-                    return ok
-                end
-
-                -- 3패킷 연사 (1ms 간격)
-                local sent = 0
-                for i = 1, 3 do
-                    if fire_one(i) then sent += 1 end
+                    if ok then sent += 1 end
                     if i < 3 then task.wait(TRIPLE_GAP) end
                 end
-
                 if triple_debug.Enabled then
-                    print(string.format("[Triple] fire %d/3 pkts | iframe %.3f transit %.3f",
-                        sent, iframe_length, transit_est))
+                    print(string.format("[Triple] fire %d/3 | iframe %.3f transit %.3f", sent, iframe_length, transit_est))
                 end
-
-                -- pending에 등록 (나중에 confirm 매칭)
-                table.insert(pending, {
-                    char = char, srv = now_srv, life = 1.5,
-                    triple = true, sent_count = sent,
-                })
+                table.insert(pending, { char = char, srv = now_srv, life = 1.5, triple = true })
                 sent_total += 1
-
                 return sent > 0
             end
 
-            -- ═══ 데미지 ack ═══
             local function on_damage(dmg)
                 if dmg.fromEntity ~= Players.LocalPlayer.Character then return end
                 if dmg.damageType ~= 0 or not dmg.entityInstance then return end
                 local stamp = dmg.entityInstance:GetAttribute("LastDamageTakenTime")
                 if type(stamp) ~= "number" or stamp ~= stamp then return end
-
-                -- 3연타: iframe 감지
                 detect_iframe(dmg.entityInstance)
 
-                -- transit 학습
-                local last_triple = nil
                 for i = #pending, 1, -1 do
                     local p = pending[i]
                     if p.char == dmg.entityInstance and p.triple then
-                        last_triple = p
+                        local transit = stamp - p.srv
+                        if transit >= 0 and transit < 0.5 then
+                            transit_est = transit_est * (1 - TRANSIT_ALPHA) + transit * TRANSIT_ALPHA
+                        end
                         break
                     end
                 end
-                if last_triple then
-                    local transit = stamp - last_triple.srv
-                    if transit >= 0 and transit < 0.5 then
-                        transit_est = transit_est * (1 - TRANSIT_ALPHA) + transit * TRANSIT_ALPHA
-                    end
-                end
 
-                -- Lock tick 정렬
                 if stamp > LockStamp then
                     for i, send in ipairs(LockSends) do
                         if not send.Done and stamp >= send.Srv - 0.05 and stamp <= send.Srv + 0.24 then
@@ -410,7 +317,6 @@ return function(deps)
                     end
                 end
 
-                -- Transit matching (일반)
                 local received = os.clock()
                 local selected, best = nil, math.huge
                 for pass = 1, 2 do
@@ -438,15 +344,9 @@ return function(deps)
                         if transit < median - OUTLIER_GAP then
                             OutlierStreak += 1
                             if OutlierStreak > OUTLIER_MAX then
-                                OutlierStreak = 0
-                                TransitRecent = {} TransitSamples = {}
-                                TransitMin = nil
-                            else
-                                usable = false
-                            end
-                        else
-                            OutlierStreak = 0
-                        end
+                                OutlierStreak = 0 TransitRecent = {} TransitSamples = {} TransitMin = nil
+                            else usable = false end
+                        else OutlierStreak = 0 end
                     end
                     if not usable then
                         for _ = 1, selected do table.remove(HitPending, 1) end
@@ -468,8 +368,7 @@ return function(deps)
                 if GhostPending[1] then table.remove(GhostPending, 1) end
             end
 
-            -- ═══ 일반 히트 ═══
-            local function send_hit(target, tool, meta)
+            local function send_hit(target, tool)
                 local remote = resolve_remote()
                 if not remote then return false end
                 local lp = entity.local_entity
@@ -479,7 +378,7 @@ return function(deps)
                 local d = tp - hp
                 local dir = d.Magnitude > 0.001 and d.Unit or Vector3.new(0, -1, 0)
                 local now_srv = WS:GetServerTimeNow()
-                local ok = pcall(function()
+                pcall(function()
                     remote:SendToServer({
                         weapon = tool,
                         chargedAttack = { chargeRatio = 0 },
@@ -496,14 +395,12 @@ return function(deps)
                 last_send = now_srv
                 local ping = Players.LocalPlayer:GetNetworkPing()
                 table.insert(HitPending, {
-                    target = target.character, sent = now_srv, timer = os.clock(),
-                    clock = now_srv, gap = 0.08,
+                    target = target.character, sent = now_srv, timer = os.clock(), gap = 0.08,
                 })
                 table.insert(GhostPending, tick() + math.max(0.3 + ping, ping * 2 + 0.3, 1))
                 return true
             end
 
-            -- ═══ MAIN HEARTBEAT ═══
             local function on_heartbeat()
                 if gen ~= session_gen then return end
                 local now = os.clock()
@@ -512,32 +409,25 @@ return function(deps)
                 last_heart = now
                 local now_srv = WS:GetServerTimeNow()
 
-                -- Triple pending 처리
                 if triple_mode.Value ~= "Off" then
                     local i = 1
                     while i <= #triple_pending do
                         local p = triple_pending[i]
                         if now_srv >= p.fire_at then
-                            fire_triple(p.target, p.tool, p.meta)
+                            fire_triple(p.target, p.tool)
                             table.remove(triple_pending, i)
-                        else
-                            i += 1
-                        end
+                        else i += 1 end
                     end
                 end
 
-                -- Ghost 체크
                 local i = 1
                 while i <= #GhostPending do
                     if tick() > GhostPending[i] then
                         table.remove(GhostPending, i)
                         ghost_total += 1
-                    else
-                        i += 1
-                    end
+                    else i += 1 end
                 end
 
-                -- Blocked 체크
                 local blocked = false
                 if not entity.is_alive then blocked = true end
                 if not blocked and require_mouse.Enabled and not UIS:IsMouseButtonPressed(0) then blocked = true end
@@ -576,7 +466,6 @@ return function(deps)
 
                 local root = Players.LocalPlayer.Character and Players.LocalPlayer.Character.PrimaryPart
                 if not root then return end
-
                 local candidates = scan_targets()
                 if #candidates == 0 then return end
 
@@ -590,7 +479,6 @@ return function(deps)
                     end
                 end
                 if #pool == 0 then return end
-
                 table.sort(pool, function(a, b)
                     local ra = recent_char ~= nil and a.character == recent_char
                     local rb = recent_char ~= nil and b.character == recent_char
@@ -600,9 +488,7 @@ return function(deps)
 
                 local tgt = pool[1]
 
-                -- ═══ 3연타 모드 ═══
                 if triple_mode.Value ~= "Off" then
-                    -- iframe 감지된 타겟만
                     local fire_at = predict_fire_at(tgt.character)
                     if fire_at and now_srv >= fire_at then
                         local queued = false
@@ -610,22 +496,17 @@ return function(deps)
                             if p.target == tgt then queued = true break end
                         end
                         if not queued then
-                            table.insert(triple_pending, {
-                                target = tgt, tool = tool, meta = m,
-                                fire_at = fire_at,
-                            })
+                            table.insert(triple_pending, { target = tgt, tool = tool, fire_at = fire_at })
                         end
                     end
                 end
 
-                -- 일반 스윙 타이밍
                 local speed = m.sword.attackSpeed or 0.3
                 local fury = 1
                 pcall(function()
                     local ch = Players.LocalPlayer.Character
                     if ch and ch:GetAttribute("StatusEffect_fury_potion") then fury = 0.65 end
                 end)
-
                 local target_interval = 10 / hits_setting.Value
                 local tick_wanted = math.floor(target_interval / SERVER_TICK + 0.5)
                 tick_floor = math.max(14, math.min(17, tick_wanted))
@@ -660,18 +541,15 @@ return function(deps)
                     local t_r = tgt.character and tgt.character.PrimaryPart
                     if t_r and math.abs(t_r.AssemblyLinearVelocity.Y) > 0.01 then airborne = true end
                 end)
-                local hit_ok = not airborne or hit_rng:NextNumber(0, 100) <= airhit.Value
-                if not hit_ok then return end
+                if airborne and hit_rng:NextNumber(0, 100) > airhit.Value then return end
 
-                -- 3연타가 아닐 때만 일반 히트
                 if triple_mode.Value == "Off" then
-                    send_hit(tgt, tool, m)
+                    send_hit(tgt, tool)
                 end
 
                 recent_char = tgt.character
                 last_send = now_srv
                 next_allowed = now_srv + math.max(speed * fury - 0.015, tick_floor * SERVER_TICK)
-                LastHit = tick()
 
                 if use_lock then
                     local n = os.clock()
@@ -695,33 +573,24 @@ return function(deps)
                 if face_tgt.Enabled and tgt.root_position then
                     local flat = (tgt.root_position - root.Position) * Vector3.new(1,0,1)
                     if flat.Magnitude > 0.001 then
-                        pcall(function()
-                            root.CFrame = CFrame.lookAt(root.Position, root.Position + flat.Unit)
-                        end)
+                        pcall(function() root.CFrame = CFrame.lookAt(root.Position, root.Position + flat.Unit) end)
                     end
                 end
             end
 
-            -- ═══ STATS ═══
             local function stats_loop()
                 while true do
                     task.wait(5)
                     if not ghost_stats.Enabled or sent_total == 0 then continue end
                     if gen ~= session_gen then return end
-                    local triple_rate = triple_stats.attempts > 0
-                        and math.floor(triple_stats.hits_multi / triple_stats.attempts * 100) or 0
-                    print(string.format("[Killaura] sent %d confirm %d ghost %d (%d%%) | tick %d (%.1f/10s) | triple %d%% (%d/%d)",
+                    local triple_rate = triple_stats.attempts > 0 and math.floor(triple_stats.hits_multi / triple_stats.attempts * 100) or 0
+                    print(string.format("[Killaura] sent %d confirm %d ghost %d (%d%%) | tick %d (%.1f/10s) | triple %d%%",
                         sent_total, confirm_total, ghost_total,
                         math.floor((ghost_total / math.max(sent_total, 1)) * 100),
-                        tick_floor, 10 / (tick_floor * SERVER_TICK),
-                        triple_rate, triple_stats.hits_multi, triple_stats.attempts))
-                    print(string.format("[Killaura] iframe %.3fs transit %.3fs",
-                        iframe_length, transit_est))
+                        tick_floor, 10 / (tick_floor * SERVER_TICK), triple_rate))
+                    print(string.format("[Killaura] iframe %.3fs transit %.3fs", iframe_length, transit_est))
                 end
             end
-
-            -- ═══ MODULE FACTORY ═══
-            local stats_thread = nil
 
             return function(enabled: boolean)
                 session_gen += 1
@@ -731,32 +600,26 @@ return function(deps)
                     reset_timing()
                     return
                 end
-
                 reset_timing()
                 last_heart = os.clock()
                 resolve_remote()
                 resolve_meta()
                 install_swing_hook()
 
-                local dmg_conn = nil
                 pcall(function()
                     local vapeEvents = getgenv().vapeEvents or (getgenv().bedwars and getgenv().bedwars.Events)
                     if vapeEvents and vapeEvents.EntityDamageEvent then
-                        dmg_conn = vapeEvents.EntityDamageEvent.Event:Connect(on_damage)
+                        clean(function()
+                            local c = vapeEvents.EntityDamageEvent.Event:Connect(on_damage)
+                            return function() c:Disconnect() end
+                        end)
                     end
                 end)
-                if not dmg_conn then
-                    pcall(function()
-                        local events = remotes.knit and remotes.knit.Events
-                        if events and events.EntityDamageEvent then
-                            dmg_conn = events.EntityDamageEvent.Event:Connect(on_damage)
-                        end
-                    end)
-                end
-                if dmg_conn then clean(function() dmg_conn:Disconnect() end) end
 
-                local hb = RS.Heartbeat:Connect(on_heartbeat)
-                clean(function() hb:Disconnect() end)
+                clean(function()
+                    local hb = RS.Heartbeat:Connect(on_heartbeat)
+                    return function() hb:Disconnect() end
+                end)
 
                 if not stats_thread then
                     stats_thread = task.spawn(stats_loop)
@@ -764,8 +627,7 @@ return function(deps)
                 end
 
                 if notify and notify.info then
-                    notify.info(handle.Name, string.format("Killaura Active (%d/10s, triple=%s)",
-                        hits_setting.Value, triple_mode.Value))
+                    notify.info(handle.Name, string.format("Killaura Active (%d/10s, triple=%s)", hits_setting.Value, triple_mode.Value))
                 end
             end
         end
