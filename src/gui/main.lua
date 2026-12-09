@@ -3653,6 +3653,13 @@ function mainapi:CreateGUI()
 end
 
 function mainapi:CreateCategory(categorysettings)
+	if self.Categories[categorysettings.Name] and self.Categories[categorysettings.Name].Type == 'Category' then
+		local existing = self.Categories[categorysettings.Name]
+		if existing.Button and existing.Button.Icon and categorysettings.Icon then
+			existing.Button.Icon.Image = categorysettings.Icon
+		end
+		return existing
+	end
 	local categoryapi = {
 		Type = 'Category',
 		Expanded = false
@@ -5834,6 +5841,11 @@ mainapi:CreateCategory({
 	Icon = getcustomasset('newvape/assets/new/utilityicon.png'),
 	Size = UDim2.fromOffset(13, 14)
 })
+mainapi:CreateCategory({
+	Name = 'Bed',
+	Icon = getcustomasset('newvape/assets/new/worldicon.png'),
+	Size = UDim2.fromOffset(13, 14)
+})
 mainapi.Categories.Main:CreateDivider('misc')
 
 
@@ -6953,7 +6965,41 @@ mainapi:Clean(inputService.InputEnded:Connect(function(inputObj)
 		table.remove(mainapi.HeldKeybinds, ind)
 	end
 end))
-
+do
+	local SIDEBAR_ORDER = {
+		Combat = 1,
+		Blatant = 2,
+		Render = 3,
+		Rage = 4,
+		Performance = 5,
+		Bed = 6,
+		Configs = 9
+	}
+	local function resortSidebar()
+		local ok, mainchildren = pcall(function()
+			return mainapi.Categories.Main.Object:FindFirstChild('Children')
+		end)
+		if not ok or not mainchildren then return end
+		for _, obj in mainchildren:GetChildren() do
+			if obj.Name == 'DividerLabel' then
+				obj.LayoutOrder = 8
+			elseif obj.Name == 'Divider' then
+				obj.LayoutOrder = 0
+			elseif obj:IsA('TextButton') then
+				obj.LayoutOrder = SIDEBAR_ORDER[obj.Name] or 50
+			end
+		end
+	end
+	resortSidebar()
+	if not getmetatable(mainapi.Categories) then
+		setmetatable(mainapi.Categories, {
+			__newindex = function(self, ind, val)
+				rawset(self, ind, val)
+				pcall(resortSidebar)
+			end
+		})
+	end
+end
 return mainapi
 
 end
