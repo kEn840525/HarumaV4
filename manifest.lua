@@ -4,6 +4,7 @@ return {
 	modules = {
 		{ name = "AutoBedDefense", category = "Bed", key = "module_autobeddefense", path = "src/modules/Bed/autobeddefense.lua" },
 		{ name = "AutoBedProtect", category = "Bed", key = "module_autobedprotect", path = "src/modules/Bed/autobedprotect.lua" },
+		{ name = "AutoBlockIn", category = "Bed", key = "module_autoblockin", path = "src/modules/Bed/autoblockin.lua" },
 		{ name = "AutoPatch", category = "Bed", key = "module_autopatch", path = "src/modules/Bed/autopatch.lua" },
 		{ name = "BridgeAssist", category = "Bed", key = "module_bridgeassist", path = "src/modules/Bed/bridgeassist.lua" },
 		{ name = "PearlAlert", category = "Bed", key = "module_pearlalert", path = "src/modules/Bed/pearlalert.lua" },
