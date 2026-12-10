@@ -1,212 +1,226 @@
---!nocheck
--- src/modules/Combat/aimassist.lua
--- HarumaV4 Smooth AimAssist (Sword-Equipped & Swinging Attack Filter Edition)
+-- src/modules/combat/aimassist.lua
+-- HarumaV4 AimAssist Module (Melee Swing Only)
 
-local module = {}
+return function(...)
+	local outerArgs = {...}
+	local isLoaded = false
 
-function module.init(mainapi)
-	local category = mainapi.Categories.Combat
-	if not category then return end
+	local function initAimAssist(Advance, handle)
+		if isLoaded then return end
 
-	local Players = game:GetService("Players")
-	local RunService = game:GetService("RunService")
-	local UserInputService = game:GetService("UserInputService")
-	local LocalPlayer = Players.LocalPlayer
-	local Camera = workspace.CurrentCamera
-
-	-- 설정 플래그 및 변수
-	local aim_enabled = false
-	local aim_smooth = { Value = 8 }
-	local aim_fov = { Value = 120 }
-	local aim_part = { Value = "RootPart" }
-	local team_check = { Enabled = true }
-	local wall_check = { Enabled = true }
-
-	-- 메인 토글 등록
-	local handle = category:CreateToggle({
-		Name = "AimAssist",
-		Function = function(callback)
-			aim_enabled = callback
-			if not callback then
-				pcall(function()
-					RunService:UnbindFromRenderStep("HarumaAimLock")
-				end)
-			end
-		end
-	})
-
-	-- 하위 세부 옵션 컨트롤러 등록
-	pcall(function()
-		handle:CreateSlider({
-			Name = "Smoothness",
-			Min = 1,
-			Max = 30,
-			Default = 8,
-			Function = function(val) aim_smooth.Value = val end
-		})
-		handle:CreateSlider({
-			Name = "FOV",
-			Min = 20,
-			Max = 360,
-			Default = 120,
-			Function = function(val) aim_fov.Value = val end
-		})
-		handle:CreateDropdown({
-			Name = "Target Part",
-			Default = "RootPart",
-			List = { "RootPart", "Head" },
-			Function = function(val) aim_part.Value = val end
-		})
-		handle:CreateToggle({
-			Name = "Team Check",
-			Default = true,
-			Function = function(val) team_check.Enabled = val end
-		})
-		handle:CreateToggle({
-			Name = "Wall Check",
-			Default = true,
-			Function = function(val) wall_check.Enabled = val end
-		})
-	end)
-
-	-- 실행기 고유 마우스 API 감지
-	local mousemoverel = (syn and syn.mousemoverel) or mousemoverel or (Input and Input.MouseMove)
-
-	-- 칼 장착 및 휘두르기(공격) 상태 판정 엔진
-	local function isSwingingSword()
-		local char = LocalPlayer.Character
-		if not char then return false end
-
-		-- 1. 현재 손에 든 도구(Tool) 감지
-		local tool = char:FindFirstChildOfClass("Tool")
-		if not tool then return false end
-
-		-- 2. 도구 이름이 검, 칼, 낫, 단검, 도끼, 야구방망이 등의 근접 무기인지 확인
-		local toolName = tool.Name:lower()
-		local isMelee = toolName:find("sword") or toolName:find("blade") or toolName:find("dagger") or 
-		                toolName:find("scythe") or toolName:find("hammer") or toolName:find("dao") or 
-		                toolName:find("axe") or toolName:find("stick") or toolName:find("rageblade")
-
-		if not isMelee then return false end
-
-		-- 3. 휘두르는 중인지 확인 (마우스 왼쪽 클릭 중이거나, 캐릭터 공격 애니메이션 활성화 중일 때)
-		local isClicking = UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
-		if isClicking then return true end
-
-		-- 애니메이션 상태 기반 폴백 검증 (모바일 대응 및 예외 상황 방지)
-		local hum = char:FindFirstChildOfClass("Humanoid")
-		local animator = hum and hum:FindFirstChildOfClass("Animator")
-		if animator then
-			for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
-				local animName = tostring(track.Animation and track.Animation.Name or ""):lower()
-				if animName:find("swing") or animName:find("attack") or animName:find("slash") then
-					return true
-				end
+		-- 1. Haruma mainapi 및 Combat 카테고리 탐색
+		local mainapi = shared.vape
+		if not (mainapi and mainapi.Categories) then
+			if type(Advance) == "table" and Advance.Categories then
+				mainapi = Advance
+			elseif type(outerArgs[1]) == "table" and outerArgs[1].Categories then
+				mainapi = outerArgs[1]
+			elseif type(outerArgs[1]) == "table" and outerArgs[1].gui and outerArgs[1].gui.Categories then
+				mainapi = outerArgs[1].gui
 			end
 		end
 
-		return false
-	end
+		if not (mainapi and mainapi.Categories and mainapi.Categories.Combat) then
+			return
+		end
 
-	-- 적군 여부 검사
-	local function isEnemy(player)
-		if not team_check.Enabled then return true end
-		if not LocalPlayer.Team or not player.Team then return true end
-		return LocalPlayer.Team ~= player.Team
-	end
+		local combatCat = mainapi.Categories.Combat
+		isLoaded = true
 
-	-- 벽 관통 여부 검사 (Raycast)
-	local function isVisible(targetPart)
-		if not wall_check.Enabled then return true end
-		Camera = workspace.CurrentCamera
-		if not Camera then return true end
+		-- 2. 필수 서비스 캐싱
+		local Players = cloneref(game:GetService("Players"))
+		local RunService = cloneref(game:GetService("RunService"))
+		local UserInputService = cloneref(game:GetService("UserInputService"))
+		local Workspace = cloneref(game:GetService("Workspace"))
 
-		local origin = Camera.CFrame.Position
-		local dir = targetPart.Position - origin
-		local params = RaycastParams.new()
-		params.FilterType = Enum.RaycastFilterType.Exclude
-		params.FilterDescendantsInstances = { LocalPlayer.Character, targetPart.Parent }
-		params.IgnoreWater = true
+		local LocalPlayer = Players.LocalPlayer
+		local Camera = Workspace.CurrentCamera
+		Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+			Camera = Workspace.CurrentCamera or Camera
+		end)
 
-		local hit = workspace:Raycast(origin, dir, params)
-		return hit == nil
-	end
+		-- 3. 근접 무기 키워드 및 상태 판별 함수
+		local meleeKeywords = {
+			"sword", "blade", "dagger", "scythe", "hammer",
+			"dao", "axe", "stick", "rageblade", "baton"
+		}
 
-	-- 최적 타겟 검색
-	local function getClosestTarget()
-		Camera = workspace.CurrentCamera
-		if not Camera then return nil end
+		local function isHoldingMeleeTool()
+			local char = LocalPlayer.Character
+			if not (char and char.Parent) then return false end
+			local tool = char:FindFirstChildOfClass("Tool")
+			if not tool then return false end
+			local name = tool.Name:lower()
+			for _, kw in ipairs(meleeKeywords) do
+				if name:find(kw) then return true end
+			end
+			return false
+		end
 
-		local closest = nil
-		local shortestDist = math.huge
-		local mousePos = UserInputService:GetMouseLocation()
+		local function isSwingingMelee()
+			if not isHoldingMeleeTool() then return false end
 
-		for _, player in ipairs(Players:GetPlayers()) do
-			if player ~= LocalPlayer and isEnemy(player) then
-				local char = player.Character
-				if char then
-					local hum = char:FindFirstChildOfClass("Humanoid")
-					local root = char:FindFirstChild("HumanoidRootPart")
+			-- 조건 A: 마우스 좌클릭 누름 상태
+			if UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+				return true
+			end
 
-					if hum and hum.Health > 0 and root then
-						local targetPart = (aim_part.Value == "Head" and char:FindFirstChild("Head")) or root
-						local screenPos, onScreen = Camera:WorldToViewportPoint(targetPart.Position)
-
-						if onScreen and screenPos.Z > 0 then
-							local dist = (Vector2.new(screenPos.X, screenPos.Y) - mousePos).Magnitude
-							if dist <= aim_fov.Value and dist < shortestDist then
-								if isVisible(targetPart) then
-									shortestDist = dist
-									closest = targetPart
-								end
-							end
-						end
+			-- 조건 B: 캐릭터의 공격 휘두르기 애니메이션 재생 상태
+			local char = LocalPlayer.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			local animator = hum and hum:FindFirstChildOfClass("Animator")
+			if animator then
+				for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+					local anim = track.Animation
+					local animName = tostring(anim and anim.Name or ""):lower()
+					if animName:find("swing") or animName:find("attack") or animName:find("slash") or animName:find("sword") then
+						return true
 					end
 				end
 			end
+
+			return false
 		end
 
-		return closest
+		-- 4. GUI 모듈 등록
+		local AimAssist
+		AimAssist = combatCat:CreateModule({
+			Name = "AimAssist",
+			Tooltip = "Smoothly aims at targets only when swinging melee weapons",
+			Function = function(callback)
+				if callback then
+					RunService:BindToRenderStep("HarumaAimLock", Enum.RenderPriority.Camera.Value + 1, function(dt)
+						-- 칼을 들고 휘두르는 중이 아니라면 에임 조준 완전 스킵
+						if not isSwingingMelee() then return end
+
+						local myChar = LocalPlayer.Character
+						local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+						if not (myChar and myRoot) then return end
+
+						local camCF = Camera.CFrame
+						local camPos = camCF.Position
+						local camLook = camCF.LookVector
+
+						local bestTargetPart = nil
+						local lowestMetric = math.huge
+
+						-- 타겟 선별 루프
+						for _, player in ipairs(Players:GetPlayers()) do
+							if player == LocalPlayer then continue end
+
+							-- 팀 체크
+							if AimAssist.Options.TeamCheck and AimAssist.Options.TeamCheck.Enabled then
+								if player.Team and LocalPlayer.Team and player.Team == LocalPlayer.Team then continue end
+								if player.TeamColor and LocalPlayer.TeamColor and player.TeamColor == LocalPlayer.TeamColor then continue end
+							end
+
+							local targetChar = player.Character
+							if not (targetChar and targetChar.Parent) then continue end
+
+							local targetHum = targetChar:FindFirstChildOfClass("Humanoid")
+							local targetRoot = targetChar:FindFirstChild("HumanoidRootPart")
+							if not (targetHum and targetHum.Health > 0 and targetRoot) then continue end
+
+							local dist = (targetRoot.Position - myRoot.Position).Magnitude
+							local maxRange = AimAssist.Options.Range and AimAssist.Options.Range.Value or 16
+							if dist > maxRange then continue end
+
+							-- 각도(FOV) 체크
+							local toTarget = (targetRoot.Position - camPos).Unit
+							local dot = math.clamp(camLook:Dot(toTarget), -1, 1)
+							local angleDeg = math.deg(math.acos(dot))
+							local maxFOV = AimAssist.Options.FOV and AimAssist.Options.FOV.Value or 70
+
+							if angleDeg > (maxFOV / 2) then continue end
+
+							-- 벽 체크
+							if AimAssist.Options.WallCheck and AimAssist.Options.WallCheck.Enabled then
+								local rayParams = RaycastParams.new()
+								rayParams.FilterType = Enum.RaycastFilterType.Exclude
+								rayParams.FilterDescendantsInstances = {myChar, Camera}
+								rayParams.IgnoreWater = true
+								local rayResult = Workspace:Raycast(camPos, targetRoot.Position - camPos, rayParams)
+								if rayResult and not rayResult.Instance:IsDescendantOf(targetChar) then
+									continue
+								end
+							end
+
+							-- 우선순위 판별 (Crosshair 각도 기준 또는 거리 기준)
+							local priority = AimAssist.Options.Priority and AimAssist.Options.Priority.Value or "Crosshair"
+							local metric = (priority == "Distance") and dist or angleDeg
+
+							if metric < lowestMetric then
+								lowestMetric = metric
+								bestTargetPart = targetChar:FindFirstChild("Head") or targetRoot
+							end
+						end
+
+						-- 조준 보간 (Smoothing Lerp)
+						if bestTargetPart then
+							local targetPos = bestTargetPart.Position
+							local targetCF = CFrame.new(camPos, targetPos)
+							local smooth = AimAssist.Options.Smoothness and AimAssist.Options.Smoothness.Value or 12
+							local smoothFactor = math.clamp((1 / math.max(smooth, 1)) * (dt * 60), 0.02, 1)
+
+							Camera.CFrame = camCF:Lerp(targetCF, smoothFactor)
+						end
+					end)
+				else
+					pcall(function()
+						RunService:UnbindFromRenderStep("HarumaAimLock")
+					end)
+				end
+			end
+		})
+
+		-- 5. 하위 컴포넌트 옵션 생성
+		AimAssist:CreateSlider({
+			Name = "Smoothness",
+			Min = 1,
+			Max = 25,
+			Decimal = 1,
+			Default = 10,
+			Tooltip = "Higher value = smoother and natural aiming"
+		})
+
+		AimAssist:CreateSlider({
+			Name = "FOV",
+			Min = 30,
+			Max = 160,
+			Decimal = 1,
+			Default = 65,
+			Tooltip = "Maximum target angle from crosshair"
+		})
+
+		AimAssist:CreateSlider({
+			Name = "Range",
+			Min = 8,
+			Max = 22,
+			Decimal = 1,
+			Default = 16,
+			Tooltip = "Target acquisition range (studs)"
+		})
+
+		AimAssist:CreateDropdown({
+			Name = "Priority",
+			List = {"Crosshair", "Distance"},
+			Default = "Crosshair",
+			Tooltip = "Target selection priority"
+		})
+
+		AimAssist:CreateToggle({
+			Name = "TeamCheck",
+			Default = true,
+			Tooltip = "Ignore teammates"
+		})
+
+		AimAssist:CreateToggle({
+			Name = "WallCheck",
+			Default = false,
+			Tooltip = "Ignore targets hidden behind walls"
+		})
 	end
 
-	-- 최고 우선순위 렌더링 스텝 바인딩
-	RunService:BindToRenderStep("HarumaAimLock", Enum.RenderPriority.Camera.Value + 1, function()
-		if not aim_enabled then return end
-
-		-- [필터 적용] 손에 칼을 들고 휘두르는(공격하는) 상태가 아니면 절대로 자동 조준하지 않음
-		if not isSwingingSword() then return end
-
-		Camera = workspace.CurrentCamera
-		if not Camera then return end
-
-		local targetPart = getClosestTarget()
-		if targetPart then
-			local targetPos = targetPart.Position
-			if targetPart.Name == "HumanoidRootPart" then
-				targetPos = targetPos + Vector3.new(0, 0.4, 0)
-			end
-
-			local smooth = math.clamp(aim_smooth.Value or 8, 1, 30)
-
-			if mousemoverel and UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter then
-				-- Shift-Lock 상태: 마우스 델타 이동 제어
-				local screenPos = Camera:WorldToViewportPoint(targetPos)
-				local mousePos = UserInputService:GetMouseLocation()
-				local deltaX = (screenPos.X - mousePos.X) / smooth
-				local deltaY = (screenPos.Y - mousePos.Y) / smooth
-				pcall(function() mousemoverel(deltaX, deltaY) end)
-			else
-				-- 일반 카메라 상태: CFrame 직접 회전 보간
-				local camCF = Camera.CFrame
-				local targetLook = (targetPos - camCF.Position).Unit
-				local currentLook = camCF.LookVector
-				local newLook = currentLook:Lerp(targetLook, 1 / smooth)
-				Camera.CFrame = CFrame.new(camCF.Position, camCF.Position + newLook)
-			end
-		end
-	end)
-
-	return handle
+	task.spawn(initAimAssist, ...)
+	return initAimAssist
 end
-
-return module
