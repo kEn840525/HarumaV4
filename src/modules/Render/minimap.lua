@@ -1,11 +1,39 @@
 --!nocheck
 -- src/modules/Render/minimap.lua
--- HarumaV4 Ported Full Vape V4 Minimap Engine (Bulletproof Edition)
+-- HarumaV4 Ported Full Vape V4 Minimap Engine (Bulletproof Auto-Mount Edition)
+
 local module = {}
 
 function module.init(mainapi)
-	local category = mainapi.Categories.Render
-	if not category then return end
+	if not mainapi then return end
+
+	-- 1. 카테고리 탐색 및 자가 생성 보장 (무음 종료 원천 차단)
+	local category = nil
+	if mainapi.Categories then
+		category = mainapi.Categories.Render or mainapi.Categories.render or mainapi.Categories.Visuals
+		if not category then
+			for k, v in pairs(mainapi.Categories) do
+				local nameStr = tostring(k):lower()
+				if nameStr == "render" or nameStr == "visuals" or (type(v) == "table" and v.Name and v.Name:lower() == "render") then
+					category = v
+					break
+				end
+			end
+		end
+	end
+
+	-- 카테고리가 등록되어 있지 않다면 강제 신설
+	if not category and mainapi.CreateCategory then
+		category = mainapi:CreateCategory({ Name = "Render" })
+		if mainapi.Categories then
+			mainapi.Categories.Render = category
+		end
+	end
+
+	if not category then
+		warn("[Haruma Minimap] Render 카테고리를 생성하거나 찾을 수 없습니다!")
+		return
+	end
 
 	local P = game:GetService("Players")
 	local T = game:GetService("Teams")
@@ -24,7 +52,7 @@ function module.init(mainapi)
 	local gridN, cellY, terrainDirty, dropHash = 64, {}, true, {}
 	local minimap_active = false
 
-	-- 토글 상태 래퍼 객체 (Vape 프로퍼티 .Enabled 호환)
+	-- 토글 옵션 래퍼
 	local show_players = { Enabled = true }
 	local show_resources = { Enabled = true }
 	local show_beds = { Enabled = true }
@@ -32,8 +60,9 @@ function module.init(mainapi)
 	local show_counts = { Enabled = true }
 	local headingOpt = { Value = "facing" }
 
-	-- Haruma GUI 메인 토글 선언
 	local minimap_toggle_cb = nil
+
+	-- GUI 메인 토글 생성
 	local handle = category:CreateToggle({
 		Name = "Minimap",
 		Function = function(callback)
@@ -43,7 +72,7 @@ function module.init(mainapi)
 		end
 	})
 
-	-- Haruma GUI 하위 컨트롤러 바인딩
+	-- 하위 세부 옵션 바인딩
 	pcall(function()
 		handle:CreateToggle({
 			Name = "Show players",
@@ -95,7 +124,7 @@ function module.init(mainapi)
 	local MIN_SIZE = 140
 	local DROP_CELL, DROP_RADIUS, DROP_RADIUS_SQ = 8, 6, 36
 	local DROP_Y_MIN, DROP_Y_MAX = -12, 4
-	local SCAN_WORKERS, SCAN_YIELD, SCAN_TIMEOUT = 4, 400, 8
+	local SCAN_WORKERS, SCAN_YIELD, SCAN_TIMEOUT = 4, 400, 6
 	local RASTER_BATCH = 100
 
 	local conns = {}
@@ -106,8 +135,17 @@ function module.init(mainapi)
 	local function genvTab() local ok, g = pcall(function() return (getgenv and getgenv()) end) return ok and g or nil end
 	local function loadAlign() local G = genvTab() if G and type(G.__MM_ALIGN) == "table" and G.__MM_ALIGN.job == game.JobId then return G.__MM_ALIGN end end
 	local function saveAlign(a) local G = genvTab() if G then pcall(function() G.__MM_ALIGN = a end) end end
-	local function toMap(x, z) local a = align local dx, dz = x - a.cx, z - a.cz return 0.5 + (dx * a.ct - dz * a.st) / (2 * a.span), 0.5 + (dx * a.st + dz * a.ct) / (2 * a.span) end
-	local function rotDir(x, z) local a = align return x * a.ct - z * a.st, x * a.st + z * a.ct end
+	local function toMap(x, z)
+		local a = align
+		if not a then return 0.5, 0.5 end
+		local dx, dz = x - a.cx, z - a.cz
+		return 0.5 + (dx * a.ct - dz * a.st) / (2 * a.span), 0.5 + (dx * a.st + dz * a.ct) / (2 * a.span)
+	end
+	local function rotDir(x, z)
+		local a = align
+		if not a then return x, z end
+		return x * a.ct - z * a.st, x * a.st + z * a.ct
+	end
 	local function colorFor(pl) return bedColorByTeam[pl.Team] or teamColorsG[pl.Team] or Color3.new(1, 1, 1) end
 
 	local function marker(color, wPx, hPx, shape, rotDeg, parent)
@@ -166,18 +204,14 @@ function module.init(mainapi)
 		for _, d in ipairs(folder:GetChildren()) do
 			pcall(function()
 				if d:IsA("BasePart") and (d.Name == "diamond" or d.Name == "emerald" or d.Name == "iron") then
-					local ok, x, y, z, amt = pcall(function()
-						local p = d.Position
-						local a = d:GetAttribute("Amount")
-						return p.X, p.Y, p.Z, (type(a) == "number") and a or 1
-					end)
-					if ok and x then
-						local kx, kz = floor(x / DROP_CELL), floor(z / DROP_CELL)
-						local key = kx .. "," .. kz
-						local b = dropHash[key]
-						if not b then b = {} dropHash[key] = b end
-						b[#b + 1] = { kind = d.Name, x = x, y = y, z = z, amount = amt }
-					end
+					local p = d.Position
+					local a = d:GetAttribute("Amount")
+					local amt = (type(a) == "number") and a or 1
+					local kx, kz = floor(p.X / DROP_CELL), floor(p.Z / DROP_CELL)
+					local key = kx .. "," .. kz
+					local b = dropHash[key]
+					if not b then b = {} dropHash[key] = b end
+					b[#b + 1] = { kind = d.Name, x = p.X, y = p.Y, z = p.Z, amount = amt }
 				end
 			end)
 		end
@@ -227,14 +261,10 @@ function module.init(mainapi)
 		for _, d in ipairs(folder:GetChildren()) do
 			pcall(function()
 				if d:IsA("BasePart") and (d.Name == "diamond" or d.Name == "emerald" or d.Name == "iron") then
-					local ok, x, y, z, amt = pcall(function()
-						local p = d.Position
-						local a = d:GetAttribute("Amount")
-						return p.X, p.Y, p.Z, (type(a) == "number") and a or 1
-					end)
-					if ok and x then
-						parts[#parts + 1] = d.Name .. ":" .. floor(x * 4) .. "," .. floor(y * 4) .. "," .. floor(z * 4) .. ":" .. amt
-					end
+					local p = d.Position
+					local a = d:GetAttribute("Amount")
+					local amt = (type(a) == "number") and a or 1
+					parts[#parts + 1] = d.Name .. ":" .. floor(p.X * 4) .. "," .. floor(p.Y * 4) .. "," .. floor(p.Z * 4) .. ":" .. amt
 				end
 			end)
 		end
@@ -343,7 +373,6 @@ function module.init(mainapi)
 		if id:match("^(emerald)_") then return "emerald", nil end
 	end
 
-	local TIMER_RETRY = 10
 	local function getGenCountdown(gen)
 		local part = gen.part
 		local label = genTimers[part]
@@ -358,7 +387,7 @@ function module.init(mainapi)
 			end)
 			label = ok and res or nil
 			genTimers[part] = label
-			if not label then genTimerRetry[part] = now + TIMER_RETRY else genTimerRetry[part] = nil end
+			if not label then genTimerRetry[part] = now + 10 else genTimerRetry[part] = nil end
 		end
 		if not label or not label:IsA("TextLabel") then return nil end
 		local ok2, text = pcall(function() return label.Text end)
@@ -383,7 +412,8 @@ function module.init(mainapi)
 		local needE, needD = max(0, expectE - alreadyE), max(0, expectD - alreadyD)
 		local ranked = {}
 		for i, g in ipairs(unknown) do
-			local dx, dz = g.pos.X - align.cx, g.pos.Z - align.cz
+			local dx = g.pos.X - (align and align.cx or 0)
+			local dz = g.pos.Z - (align and align.cz or 0)
 			ranked[i] = { g = g, d = dx * dx + dz * dz }
 		end
 		table.sort(ranked, function(a, b) return a.d < b.d end)
@@ -537,7 +567,7 @@ function module.init(mainapi)
 	end
 
 	local function updateDrops(force)
-		if not dropLayer then return end
+		if not dropLayer or not align then return end
 		local function clearFrames()
 			if #dropFrames > 0 then
 				for i = 1, #dropFrames do pcall(function() dropFrames[i]:Destroy() end) end
@@ -551,11 +581,11 @@ function module.init(mainapi)
 		for _, d in ipairs(folder:GetChildren()) do
 			pcall(function()
 				if d:IsA("BasePart") and (d.Name == "diamond" or d.Name == "emerald") then
-					local okP, x, y, z = pcall(function() local p = d.Position return p.X, p.Y, p.Z end)
-					if okP and x and y < 50000 and not isNearGen(x, y, z) then
-						local kx, kz = floor(x / 3 + 0.5), floor(z / 3 + 0.5)
+					local p = d.Position
+					if p and p.Y < 50000 and not isNearGen(p.X, p.Y, p.Z) then
+						local kx, kz = floor(p.X / 3 + 0.5), floor(p.Z / 3 + 0.5)
 						local key = d.Name .. "|" .. kx .. "," .. kz
-						if not groups[key] then groups[key] = { name = d.Name, x = x, z = z, n = 0 } order[#order + 1] = groups[key] end
+						if not groups[key] then groups[key] = { name = d.Name, x = p.X, z = p.Z, n = 0 } order[#order + 1] = groups[key] end
 						groups[key].n += 1
 					end
 				end
@@ -613,7 +643,7 @@ function module.init(mainapi)
 		lastGenSig, lastDropSig, lastDropChangeSig = "", "", ""
 		dropDirty, dropHashDirty, terrainDirty = false, true, true
 	end
--- [PART 1 끝 - 아래로 바로 이어집니다]
+
 	local function parallelScan(gen, mode, cb)
 		local needBeds = mode ~= "struct"
 		local needGens = mode ~= "struct"
@@ -646,9 +676,9 @@ function module.init(mainapi)
 						local d = desc[i]
 						if d and d.Parent then
 							pcall(function()
-								if needBeds and d:IsA("BasePart") and d.Name:lower() == "bed" and d.Parent.Name:lower():find("bed") then
-									local okB, p, c, l = pcall(function() return d.Position, d.Color, d.CFrame.LookVector end)
-									if okB and p then bucket.beds[#bucket.beds + 1] = { part = d, pos = p, color = c, look = l } end
+								if needBeds and d:IsA("BasePart") and d.Name:lower():find("bed") then
+									local p, c, l = d.Position, d.Color, d.CFrame.LookVector
+									bucket.beds[#bucket.beds + 1] = { part = d, pos = p, color = c, look = l }
 								end
 								if needGens and d.Name == "GeneratorAdornee" and d:IsA("BasePart") and not bucket.seenGen[d] then
 									bucket.seenGen[d] = true
@@ -676,7 +706,7 @@ function module.init(mainapi)
 			while done < SCAN_WORKERS do
 				task.wait(0.03)
 				waited += 0.03
-				if waited > SCAN_TIMEOUT + 2 then timedOut = true break end
+				if waited > SCAN_TIMEOUT + 1 then timedOut = true break end
 			end
 			if gen ~= buildGen then return end
 			local allBeds, allGens, allStructs = {}, {}, {}
@@ -798,6 +828,7 @@ function module.init(mainapi)
 	end
 
 	local function buildGui()
+		if gui and gui.Parent then return true end
 		local pg = nil
 		pcall(function() pg = (gethui and gethui()) or game:GetService("CoreGui") end)
 		if not pg then pg = P.LocalPlayer:FindFirstChildOfClass("PlayerGui") end
@@ -821,6 +852,7 @@ function module.init(mainapi)
 
 			local rc = Instance.new("UICorner") rc.CornerRadius = UDim.new(0, 5) rc.Parent = root
 			local rs = Instance.new("UIStroke") rs.Color = STROKE rs.Thickness = 1 rs.ApplyStrokeMode = Enum.ApplyStrokeMode.Border rs.Parent = root
+
 			local header = Instance.new("Frame") header.Size = UDim2.new(1, 0, 0, 28) header.BackgroundColor3 = MAIN_DARK header.BorderSizePixel = 0 header.Parent = root
 			local hc = Instance.new("UICorner") hc.CornerRadius = UDim.new(0, 5) hc.Parent = header
 			local hfix = Instance.new("Frame") hfix.Size = UDim2.new(1, 0, 0, 5) hfix.Position = UDim2.new(0, 0, 1, -5) hfix.BackgroundColor3 = MAIN_DARK hfix.BorderSizePixel = 0 hfix.Parent = header
@@ -989,13 +1021,7 @@ function module.init(mainapi)
 			end)
 		end)
 
-		if not ok then
-			warn("[Minimap] buildGui failed: " .. tostring(err))
-			if gui then pcall(function() gui:Destroy() end) end
-			gui, root = nil, nil
-			return false
-		end
-		return true
+		return ok
 	end
 
 	refreshTerrain = function(force)
@@ -1004,28 +1030,20 @@ function module.init(mainapi)
 		local gen = buildGen
 		parallelScan(gen, "struct", function(_, _, structures, complete)
 			if gen ~= buildGen then return end
-			if not complete then warn("[Minimap] terrain scan incomplete") return end
+			if not complete then return end
 			rasterizeIncremental(structures, gen)
 		end)
 	end
 
 	local function build()
-		teardown()
+		-- 즉시 GUI 생성 (지형 스캔 대기 없이 창 팝업)
+		buildGui()
+
 		local gen = buildGen
 		parallelScan(gen, "full", function(beds, gs, structures, complete)
 			if gen ~= buildGen then return end
-			
-			if #beds == 0 then
-				warn("[Minimap] No beds found. Retrying in 3 seconds...")
-				task.delay(3, function()
-					if gen == buildGen and minimap_active then
-						build()
-					end
-				end)
-				return
-			end
-
 			gens = gs
+
 			local teamColors = {}
 			local teamCount = 0
 			for _, t in ipairs(T:GetTeams()) do
@@ -1035,6 +1053,7 @@ function module.init(mainapi)
 			teamColorsG = teamColors
 			rebuildTeamColorMap()
 			assignBedTeams(beds, teamColors)
+
 			local myBed = nil
 			bedColorByTeam = {}
 			local myTeam = P.LocalPlayer.Team
@@ -1043,6 +1062,7 @@ function module.init(mainapi)
 				if b.team then bedColorByTeam[b.team] = b.color end
 				if myTeam and b.team and b.team == myTeam then myBed = b end
 			end
+
 			local minx, maxx, minz, maxz = 1e9, -1e9, 1e9, -1e9
 			for i = 1, #beds do
 				local p = beds[i].pos
@@ -1054,6 +1074,14 @@ function module.init(mainapi)
 				if p.X < minx then minx = p.X end if p.X > maxx then maxx = p.X end
 				if p.Z < minz then minz = p.Z end if p.Z > maxz then maxz = p.Z end
 			end
+
+			-- 침대나 발전기가 없더라도 내 플레이어 위치를 기반으로 맵 정렬 폴백
+			local hrp = P.LocalPlayer.Character and P.LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+			local ppos = hrp and hrp.Position or Vector3.new(0, 0, 0)
+			if minx == 1e9 then
+				minx, maxx, minz, maxz = ppos.X - 150, ppos.X + 150, ppos.Z - 150, ppos.Z + 150
+			end
+
 			local cx, cz = (minx + maxx) * 0.5, (minz + maxz) * 0.5
 			local theta
 			if myBed then
@@ -1064,6 +1092,7 @@ function module.init(mainapi)
 				if c then theta, cx, cz = c.theta, c.cx, c.cz end
 			end
 			if not theta then theta = 0 end
+
 			align = { theta = theta, ct = math.cos(theta), st = math.sin(theta), cx = cx, cz = cz, span = 1 }
 			local a = align
 			local function acc(x, z)
@@ -1071,18 +1100,23 @@ function module.init(mainapi)
 				local ex = max(abs(dx * a.ct - dz * a.st), abs(dx * a.st + dz * a.ct))
 				if ex > a.span then a.span = ex end
 			end
+
 			for i = 1, #beds do acc(beds[i].pos.X, beds[i].pos.Z) end
 			for i = 1, #gens do acc(gens[i].pos.X, gens[i].pos.Z) end
+			if a.span < 50 then a.span = 120 end
 			a.span += 20
+
 			inferGenKindsFallback(gens, teamCount)
 			rebuildDropHash()
+
 			for i = 1, #gens do
 				local g = gens[i]
 				g.stored = tallyAt(g.pos.X, g.pos.Y, g.pos.Z, g.kind)
 				g.countdown = getGenCountdown(g)
 			end
+
 			if gen ~= buildGen then return end
-			if not buildGui() then teardown() return end
+
 			do
 				local dot = hudLayer and hudLayer:FindFirstChild("NorthDot")
 				if dot then
@@ -1090,7 +1124,9 @@ function module.init(mainapi)
 					dot.Position = UDim2.fromScale(0.5 + nx * 0.46, 0.5 + nz * 0.46)
 				end
 			end
+
 			drawGenIcons(true)
+
 			for i = 1, #beds do
 				local b = beds[i]
 				local sx, sy = toMap(b.pos.X, b.pos.Z)
@@ -1099,6 +1135,7 @@ function module.init(mainapi)
 				bedMarks[#bedMarks + 1] = { part = b.part, body = bedIcon(b.color, sx, sy, deg) }
 			end
 			updateBeds()
+
 			if complete then rasterizeIncremental(structures, gen) else terrainDirty = true end
 			updateDrops(true)
 
@@ -1108,6 +1145,7 @@ function module.init(mainapi)
 				conns[#conns + 1] = dropFolder.ChildAdded:Connect(markDirty)
 				conns[#conns + 1] = dropFolder.ChildRemoved:Connect(markDirty)
 			end
+
 			local blocks = workspace:FindFirstChild("Blocks")
 			if blocks then
 				local queued = false
@@ -1124,6 +1162,7 @@ function module.init(mainapi)
 				conns[#conns + 1] = blocks.ChildAdded:Connect(queue)
 				conns[#conns + 1] = blocks.ChildRemoved:Connect(queue)
 			end
+
 			conns[#conns + 1] = P.PlayerRemoving:Connect(function(pl)
 				local m = pmark[pl]
 				if m then
@@ -1132,10 +1171,12 @@ function module.init(mainapi)
 					pcall(function() m.v:Destroy() end)
 				end
 			end)
+
 			conns[#conns + 1] = RS.Heartbeat:Connect(function()
 				if gen ~= buildGen then return end
 				on_render()
 			end)
+
 			task.spawn(function()
 				local lastSync, genIdx = 0, 1
 				while true do
@@ -1173,7 +1214,11 @@ function module.init(mainapi)
 
 	minimap_toggle_cb = function(enabled)
 		minimap_active = enabled
-		if enabled then build() else teardown() end
+		if enabled then
+			build()
+		else
+			teardown()
+		end
 	end
 
 	return handle
