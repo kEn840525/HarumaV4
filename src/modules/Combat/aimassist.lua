@@ -21,7 +21,7 @@ return function(deps)
 		local body_parts = { "UpperTorso", "Torso", "HumanoidRootPart" }
 		local head_parts = { "Head" }
 		local SHAKE_SCALE = 0.01
-		-- ═══ 자동 동작 파라미터 (토글 없이 항상 적용) ═══
+		-- ═══ 자동 동작 파라미터 ═══
 		local AUTO_LEAD = 0.08
 		local AUTO_V_MULT = 0.85
 		local AUTO_SEARCH_HZ = 480
@@ -34,11 +34,11 @@ return function(deps)
 			local entity = Advance.entity
 			local store = Advance.store
 			local wallcheck_svc = Advance.wallcheck
-			if not entity or not store then return nil end
+			
 			local RS = game:GetService("RunService")
 			local UIS = game:GetService("UserInputService")
 			local Players = game:GetService("Players")
-			-- ═══ OPTIONS (조작감 설정만 — 스마트 기능은 전부 자동) ═══
+			-- ═══ OPTIONS ═══
 			local targets = handle:CreateTargets({
 				Players = true, NPCs = true, Walls = false, Invisible = false,
 			})
@@ -149,6 +149,7 @@ return function(deps)
 				return score
 			end
 			local function search_best(players_flag, npcs_flag, cam_pos, cam_look, local_root)
+				if not entity then return nil end
 				local f = opts_cache.flags
 				f.players = players_flag
 				f.npcs = npcs_flag
@@ -161,6 +162,72 @@ return function(deps)
 				if result and is_own_team(result) then return nil end
 				return result
 			end
+
+			-- API 마비 시 자동 구동되는 초고성능 독립 스캐너 (Bulletproof Fallback)
+			local function get_fallback_target(cam, local_root)
+				local best_target = nil
+				local best_score = 1e9
+				local max_dist = distance.Value
+				local lp = Players.LocalPlayer
+
+				for _, p in ipairs(Players:GetPlayers()) do
+					if p == lp then continue end
+					local ch = p.Character
+					if not ch then continue end
+
+					local hum = ch:FindFirstChildOfClass("Humanoid")
+					if not hum or hum.Health <= 0 then continue end
+					local hrp = ch:FindFirstChild("HumanoidRootPart")
+					if not hrp then continue end
+
+					-- 팀 조건 검증
+					if team_check.Enabled then
+						if p.Team == lp.Team then continue end
+						local their_attr = team_key(p:GetAttribute("Team"))
+						local my_attr = team_key(lp:GetAttribute("Team"))
+						if their_attr and my_attr and their_attr == my_attr then continue end
+					end
+
+					local pos = hrp.Position
+					local dist = (pos - local_root).Magnitude
+					if dist > max_dist then continue end
+
+					local cam_pos = cam.CFrame.Position
+					local cam_look = cam.CFrame.LookVector
+					local to_t = pos - cam_pos
+					local angle = 0
+					if to_t.Magnitude > 0.5 then
+						local dot = math.clamp(cam_look:Dot(to_t.Unit), -1, 1)
+						angle = math.acos(dot)
+					end
+
+					if max_angle.Value < 180 and angle > math.rad(max_angle.Value) then
+						continue
+					end
+
+					if wallcheck_svc then
+						local ok, vis = pcall(function()
+							return wallcheck_svc:point(cam_pos, pos, { character = ch })
+						end)
+						if ok and not vis then continue end
+					end
+
+					local score = (dist / max_dist) + (angle / math.pi) * 1.5
+					if score < best_score then
+						best_score = score
+						best_target = {
+							character = ch,
+							root_position = pos,
+							health = hum.Health,
+							max_health = hum.MaxHealth,
+							velocity = hrp.AssemblyLinearVelocity,
+							is_local = false
+						}
+					end
+				end
+				return best_target
+			end
+
 			local function should_switch(old, new, cam_pos, cam_look, origin)
 				if not old then return true end
 				if not is_valid_target(old) or is_own_team(old) then return true end
@@ -178,12 +245,50 @@ return function(deps)
 				end)
 				return ok and result
 			end
-			-- 타겟 선정: hysteresis+damage lock(2s)+peek buffer(0.5s) 전부 자동 내장
+
+			-- 타겟 선정 통합 제어기
 			local function get_target(cam, local_root)
-				local snapshot = store:get()
-				if not snapshot or not snapshot.hand or snapshot.hand.toolType ~= "sword" then
+				-- 1순위: 하이브리드 인벤토리 무기 정밀 판별 게이트
+				local is_holding_sword = false
+				pcall(function()
+					local lp = Players.LocalPlayer
+					local ch = lp and lp.Character
+					local item = ch and ch:FindFirstChild("HandInvItem")
+					if item then
+						local val = tostring(item.Value):lower()
+						if val:find("sword") or val:find("blade") or val:find("katana") or val:find("scythe") or val:find("dagger") or val:find("hammer") or val:find("axe") then
+							is_holding_sword = true
+						end
+					end
+				end)
+
+				-- 2순위: 구버전 Vape Store 스냅샷 보조 판별
+				if not is_holding_sword then
+					pcall(function()
+						local snapshot = store and store:get()
+						if snapshot and snapshot.hand and (snapshot.hand.toolType == "sword" or snapshot.hand.toolType == "axe") then
+							is_holding_sword = true
+						end
+					end)
+				end
+
+				-- 3순위: 베드워즈 인벤토리 시스템 자체가 없는 타 게임/로비인 경우 무조건 게이트 패스
+				if not is_holding_sword then
+					local has_inv_system = false
+					pcall(function()
+						if Players.LocalPlayer.Character:FindFirstChild("HandInvItem") then
+							has_inv_system = true
+						end
+					end)
+					if not has_inv_system then
+						is_holding_sword = true
+					end
+				end
+
+				if not is_holding_sword then
 					return nil
 				end
+
 				local now = os.clock()
 				if last_target then
 					if not is_valid_target(last_target) or is_own_team(last_target) then
@@ -225,13 +330,25 @@ return function(deps)
 				local cam_look = cam and cam.CFrame.LookVector or nil
 				local players_on = (targets.Players and targets.Players.Enabled) == true
 				local npcs_on = (targets.NPCs and targets.NPCs.Enabled) == true
+				
 				local new_target = nil
-				if players_on and npcs_on then
-					new_target = search_best(true, false, cam_pos, cam_look, local_root)
-						or search_best(false, true, cam_pos, cam_look, local_root)
-				elseif players_on or npcs_on then
-					new_target = search_best(players_on, npcs_on, cam_pos, cam_look, local_root)
+				local ok_scan = false
+				if entity then
+					ok_scan, new_target = pcall(function()
+						if players_on and npcs_on then
+							return search_best(true, false, cam_pos, cam_look, local_root)
+								or search_best(false, true, cam_pos, cam_look, local_root)
+						elseif players_on or npcs_on then
+							return search_best(players_on, npcs_on, cam_pos, cam_look, local_root)
+						end
+					end)
 				end
+
+				-- 프레임워크 스캐너 작동 불가 시 로컬 스캐너 즉각 보완 적용
+				if not ok_scan or not new_target then
+					new_target = get_fallback_target(cam, local_root)
+				end
+
 				if not new_target then return last_target end
 				if last_target and new_target ~= last_target then
 					if not should_switch(last_target, new_target, cam_pos, cam_look, local_root) then
@@ -241,6 +358,7 @@ return function(deps)
 				last_target = new_target
 				return last_target
 			end
+
 			-- 예측: 리드+가속도 자동 내장
 			local function predict_aim(target, base_pos)
 				local sv = target.smooth_velocity or target.velocity
@@ -256,7 +374,8 @@ return function(deps)
 				end
 				return base_pos + Vector3.new(dx, dy, dz)
 			end
-			-- 조준 적용 통합: 스무딩+각속도 상한+수직감도 한 번에 (구 버전의 덮어쓰기 결함 수정)
+
+			-- 조준 적용 통합
 			local function apply_aim(cam, goal_pos, delta)
 				local cam_pos = cam.CFrame.Position
 				local to_goal = goal_pos - cam_pos
@@ -290,18 +409,26 @@ return function(deps)
 					cam.CFrame = cam.CFrame:Lerp(goal_cf, alpha)
 				end
 			end
+
 			local function on_render(delta)
 				local cam = workspace.CurrentCamera
 				if not cam then return end
-				local local_entity = entity.local_entity
-				if not local_entity or not local_entity.is_alive then return end
-				-- 자동 개시: 좌클릭 홀드 중에만 조준 (칼 게이트는 get_target 내부)
+				
+				-- 로컬 플레이어 생존 상태 검증
+				local lp = Players.LocalPlayer
+				local char = lp and lp.Character
+				local hum = char and char:FindFirstChildOfClass("Humanoid")
+				if not hum or hum.Health <= 0 then return end
+
+				-- 마우스 좌클릭 입력 검증
 				if not UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
 					last_aim_pos = nil
 					return
 				end
+
 				local local_root = get_local_root()
 				if not local_root then return end
+
 				local target = get_target(cam, local_root)
 				local now = os.clock()
 				local goal_pos = nil
@@ -337,7 +464,6 @@ return function(deps)
 					end
 				end
 				if not goal_pos then
-					-- 시선 유지(자동): 타겟 순간 이탈 시 0.25s간 마지막 조준점 버팀
 					if last_aim_pos and (now - last_aim_time) < AUTO_RELEASE_HOLD then
 						goal_pos = last_aim_pos
 					else
@@ -346,6 +472,7 @@ return function(deps)
 				end
 				apply_aim(cam, goal_pos, delta)
 			end
+
 			local function on_render_safe(delta)
 				local ok, err = pcall(on_render, delta)
 				if not ok then
@@ -363,6 +490,7 @@ return function(deps)
 					notify.info(handle.Name, active and "Active" or "Off")
 				end
 			end
+
 			return function(enabled)
 				pcall(function() RS:UnbindFromRenderStep(RENDER_STEP) end)
 				last_target = nil
