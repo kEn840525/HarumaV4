@@ -1,1227 +1,371 @@
---!nocheck
--- src/modules/Render/minimap.lua
--- HarumaV4 Ported Full Vape V4 Minimap Engine (Bulletproof Auto-Mount Edition)
+-- src/modules/render/minimap.lua
+-- HarumaV4 Minimap Module (Render Category)
 
-local module = {}
+return function(...)
+	local outerArgs = {...}
+	local isLoaded = false
 
-function module.init(mainapi)
-	if not mainapi then return end
+	local function initMinimap(Advance, handle)
+		if isLoaded then return end
 
-	-- 1. 카테고리 탐색 및 자가 생성 보장 (무음 종료 원천 차단)
-	local category = nil
-	if mainapi.Categories then
-		category = mainapi.Categories.Render or mainapi.Categories.render or mainapi.Categories.Visuals
-		if not category then
-			for k, v in pairs(mainapi.Categories) do
-				local nameStr = tostring(k):lower()
-				if nameStr == "render" or nameStr == "visuals" or (type(v) == "table" and v.Name and v.Name:lower() == "render") then
-					category = v
-					break
-				end
+		-- 1. Haruma mainapi 및 Render 카테고리 탐색
+		local mainapi = shared.vape
+		if not (mainapi and mainapi.Categories) then
+			if type(Advance) == "table" and Advance.Categories then
+				mainapi = Advance
+			elseif type(outerArgs[1]) == "table" and outerArgs[1].Categories then
+				mainapi = outerArgs[1]
+			elseif type(outerArgs[1]) == "table" and outerArgs[1].gui and outerArgs[1].gui.Categories then
+				mainapi = outerArgs[1].gui
+			elseif type(outerArgs[1]) == "table" and outerArgs[1].main and outerArgs[1].main.Categories then
+				mainapi = outerArgs[1].main
 			end
 		end
-	end
 
-	-- 카테고리가 등록되어 있지 않다면 강제 신설
-	if not category and mainapi.CreateCategory then
-		category = mainapi:CreateCategory({ Name = "Render" })
-		if mainapi.Categories then
-			mainapi.Categories.Render = category
+		if not (mainapi and mainapi.Categories and mainapi.Categories.Render) then
+			return
 		end
-	end
 
-	if not category then
-		warn("[Haruma Minimap] Render 카테고리를 생성하거나 찾을 수 없습니다!")
-		return
-	end
+		local renderCat = mainapi.Categories.Render
+		isLoaded = true
 
-	local P = game:GetService("Players")
-	local T = game:GetService("Teams")
-	local RS = game:GetService("RunService")
-	local UIS = game:GetService("UserInputService")
-	local CS = game:GetService("CollectionService")
-	local V2 = Vector2.new
-	local abs, floor, sqrt, max, min, clamp = math.abs, math.floor, math.sqrt, math.max, math.min, math.clamp
+		-- 2. 필수 서비스 캐싱
+		local Players = cloneref(game:GetService("Players"))
+		local RunService = cloneref(game:GetService("RunService"))
+		local UserInputService = cloneref(game:GetService("UserInputService"))
+		local Workspace = cloneref(game:GetService("Workspace"))
 
-	local refreshTerrain
-	local lastDropSig, lastGenSig, lastDropChangeSig = "", "", ""
-	local dropDirty, dropHashDirty, buildGen = false, true, 0
-	local genTimerRetry, genTimers = setmetatable({}, { __mode = "k" }), setmetatable({}, { __mode = "k" })
-	local genLabelCache, pmark, bedMarks, dropFrames, terrainFrames = {}, {}, {}, {}, {}
-	local gens, align, teamColorsG, teamColorsG_byName, bedColorByTeam = {}, nil, {}, {}, {}
-	local gridN, cellY, terrainDirty, dropHash = 64, {}, true, {}
-	local minimap_active = false
-
-	-- 토글 옵션 래퍼
-	local show_players = { Enabled = true }
-	local show_resources = { Enabled = true }
-	local show_beds = { Enabled = true }
-	local show_terrain = { Enabled = true }
-	local show_counts = { Enabled = true }
-	local headingOpt = { Value = "facing" }
-
-	local minimap_toggle_cb = nil
-
-	-- GUI 메인 토글 생성
-	local handle = category:CreateToggle({
-		Name = "Minimap",
-		Function = function(callback)
-			if minimap_toggle_cb then
-				minimap_toggle_cb(callback)
-			end
-		end
-	})
-
-	-- 하위 세부 옵션 바인딩
-	pcall(function()
-		handle:CreateToggle({
-			Name = "Show players",
-			Default = true,
-			Function = function(val) show_players.Enabled = val end
-		})
-		handle:CreateToggle({
-			Name = "Show resources",
-			Default = true,
-			Function = function(val) show_resources.Enabled = val end
-		})
-		handle:CreateToggle({
-			Name = "Show beds",
-			Default = true,
-			Function = function(val) show_beds.Enabled = val end
-		})
-		handle:CreateToggle({
-			Name = "Show terrain",
-			Default = true,
-			Function = function(val)
-				show_terrain.Enabled = val
-				if show_terrain.Enabled and refreshTerrain then refreshTerrain(true) end
-			end
-		})
-		handle:CreateToggle({
-			Name = "Show gen counts",
-			Default = true,
-			Function = function(val) show_counts.Enabled = val end
-		})
-		handle:CreateDropdown({
-			Name = "Heading",
-			Default = "facing",
-			List = { "facing", "velocity" },
-			Function = function(val) headingOpt.Value = val end
-		})
-	end)
-
-	local MAIN = Color3.fromRGB(26, 25, 26)
-	local MAIN_LIGHT = Color3.fromRGB(38, 37, 38)
-	local MAIN_DARK = Color3.fromRGB(18, 17, 18)
-	local TEXT = Color3.fromRGB(200, 200, 200)
-	local TEXT_DIM = Color3.fromRGB(140, 140, 140)
-	local STROKE = Color3.fromRGB(55, 54, 55)
-	local ACCENT = Color3.fromHSV(0.46, 0.96, 0.52)
-	local COL_DIA = Color3.fromRGB(90, 190, 255)
-	local COL_EME = Color3.fromRGB(60, 220, 120)
-	local COL_IRON = Color3.fromRGB(235, 235, 235)
-	local TERR_A, TERR_B, TERR_C = Color3.fromRGB(30, 32, 38), Color3.fromRGB(45, 48, 56), Color3.fromRGB(60, 64, 74)
-	local MIN_SIZE = 140
-	local DROP_CELL, DROP_RADIUS, DROP_RADIUS_SQ = 8, 6, 36
-	local DROP_Y_MIN, DROP_Y_MAX = -12, 4
-	local SCAN_WORKERS, SCAN_YIELD, SCAN_TIMEOUT = 4, 400, 6
-	local RASTER_BATCH = 100
-
-	local conns = {}
-	local gui, root, canvas
-	local terrainLayer, bedLayer, genLayer, genLabelLayer, dropLayer, hudLayer
-
-	local function normTeam(s) return (s or ""):lower():gsub("%s+", ""):gsub("_", ""):gsub("team$", "") end
-	local function genvTab() local ok, g = pcall(function() return (getgenv and getgenv()) end) return ok and g or nil end
-	local function loadAlign() local G = genvTab() if G and type(G.__MM_ALIGN) == "table" and G.__MM_ALIGN.job == game.JobId then return G.__MM_ALIGN end end
-	local function saveAlign(a) local G = genvTab() if G then pcall(function() G.__MM_ALIGN = a end) end end
-	local function toMap(x, z)
-		local a = align
-		if not a then return 0.5, 0.5 end
-		local dx, dz = x - a.cx, z - a.cz
-		return 0.5 + (dx * a.ct - dz * a.st) / (2 * a.span), 0.5 + (dx * a.st + dz * a.ct) / (2 * a.span)
-	end
-	local function rotDir(x, z)
-		local a = align
-		if not a then return x, z end
-		return x * a.ct - z * a.st, x * a.st + z * a.ct
-	end
-	local function colorFor(pl) return bedColorByTeam[pl.Team] or teamColorsG[pl.Team] or Color3.new(1, 1, 1) end
-
-	local function marker(color, wPx, hPx, shape, rotDeg, parent)
-		local f = Instance.new("Frame")
-		f.AnchorPoint = V2(0.5, 0.5)
-		f.Size = UDim2.fromOffset(wPx, hPx or wPx)
-		f.BackgroundColor3 = color
-		f.BorderSizePixel = 0
-		if shape == "circle" then
-			local c = Instance.new("UICorner") c.CornerRadius = UDim.new(1, 0) c.Parent = f
-		elseif shape == "diamond" then
-			f.Rotation = 45
-		elseif rotDeg then
-			f.Rotation = rotDeg
-		end
-		f.Parent = parent
-		return f
-	end
-
-	local function place(f, sx, sy) f.Position = UDim2.fromScale(sx, sy) return f end
-
-	local function ensureMark(pl)
-		local m = pmark[pl]
-		if m then return m end
-		local isMe = pl == P.LocalPlayer
-		local ball = marker(colorFor(pl), isMe and 9 or 7, nil, "circle")
-		ball.ZIndex = 8
-		local s = Instance.new("UIStroke")
-		s.Color = isMe and Color3.new(1, 1, 1) or Color3.new(0, 0, 0)
-		s.Thickness = isMe and 1.6 or 1
-		s.Parent = ball
-		local v = Instance.new("Frame")
-		v.AnchorPoint = V2(0.5, 0.5)
-		v.Size = UDim2.fromOffset(14, 14)
-		v.BackgroundTransparency = 1
-		v.ZIndex = 9
-		for _, cfg in ipairs({{45, 0.3}, {-45, 0.7}}) do
-			local bar = Instance.new("Frame")
-			bar.AnchorPoint = V2(0.5, 0.5)
-			bar.Size = UDim2.fromOffset(2, 7)
-			bar.Position = UDim2.fromScale(cfg[2], 0.42)
-			bar.Rotation = cfg[1]
-			bar.BackgroundColor3 = Color3.new(1, 1, 1)
-			bar.BorderSizePixel = 0
-			bar.Parent = v
-		end
-		m = { ball = ball, v = v, rot = 0, lastFx = 0, lastFz = -1, lastSx = -1, lastSy = -1, lastOffX = -1, lastOffY = -1 }
-		pmark[pl] = m
-		return m
-	end
-
-	local function rebuildDropHash()
-		dropHash = {}
-		local folder = workspace:FindFirstChild("ItemDrops")
-		if not folder then dropHashDirty = false return end
-		for _, d in ipairs(folder:GetChildren()) do
-			pcall(function()
-				if d:IsA("BasePart") and (d.Name == "diamond" or d.Name == "emerald" or d.Name == "iron") then
-					local p = d.Position
-					local a = d:GetAttribute("Amount")
-					local amt = (type(a) == "number") and a or 1
-					local kx, kz = floor(p.X / DROP_CELL), floor(p.Z / DROP_CELL)
-					local key = kx .. "," .. kz
-					local b = dropHash[key]
-					if not b then b = {} dropHash[key] = b end
-					b[#b + 1] = { kind = d.Name, x = p.X, y = p.Y, z = p.Z, amount = amt }
-				end
-			end)
-		end
-		dropHashDirty = false
-	end
-
-	local function tallyAt(x, y, z, kind)
-		if kind == "?" then return 0 end
-		local kx, kz = floor(x / DROP_CELL), floor(z / DROP_CELL)
-		local total = 0
-		for ox = -1, 1 do
-			for oz = -1, 1 do
-				local b = dropHash[(kx + ox) .. "," .. (kz + oz)]
-				if b then
-					for i = 1, #b do
-						local d = b[i]
-						if d.kind == kind then
-							local dx, dz = d.x - x, d.z - z
-							local dy = d.y - y
-							if dx * dx + dz * dz <= DROP_RADIUS_SQ and dy >= DROP_Y_MIN and dy <= DROP_Y_MAX then
-								total = total + d.amount
-							end
-						end
-					end
-				end
-			end
-		end
-		return total
-	end
-
-	local function isNearGen(px, py, pz)
-		for i = 1, #gens do
-			local g = gens[i]
-			local dx, dz = px - g.pos.X, pz - g.pos.Z
-			if dx * dx + dz * dz <= DROP_RADIUS_SQ then
-				local dy = py - g.pos.Y
-				if dy >= DROP_Y_MIN and dy <= DROP_Y_MAX then return true end
-			end
-		end
-		return false
-	end
-
-	local function computeDropSig()
-		local folder = workspace:FindFirstChild("ItemDrops")
-		if not folder then return "" end
-		local parts = {}
-		for _, d in ipairs(folder:GetChildren()) do
-			pcall(function()
-				if d:IsA("BasePart") and (d.Name == "diamond" or d.Name == "emerald" or d.Name == "iron") then
-					local p = d.Position
-					local a = d:GetAttribute("Amount")
-					local amt = (type(a) == "number") and a or 1
-					parts[#parts + 1] = d.Name .. ":" .. floor(p.X * 4) .. "," .. floor(p.Y * 4) .. "," .. floor(p.Z * 4) .. ":" .. amt
-				end
-			end)
-		end
-		table.sort(parts)
-		return table.concat(parts, "|")
-	end
-
-	local function terrainColor(y)
-		if y < 40 then return TERR_A elseif y < 52 then return TERR_B end
-		return TERR_C
-	end
-
-	local function drawTerrain()
-		for _, f in ipairs(terrainFrames) do pcall(function() f:Destroy() end) end
-		terrainFrames = {}
-		if not show_terrain.Enabled or not terrainLayer or not align or terrainDirty then return end
-		for r = 1, gridN do
-			local base = (r - 1) * gridN
-			local c = 1
-			while c <= gridN do
-				if cellY[base + c] then
-					local c0 = c
-					local ymax = cellY[base + c]
-					while c <= gridN and cellY[base + c] do
-						if cellY[base + c] > ymax then ymax = cellY[base + c] end
-						c += 1
-					end
-					local f = Instance.new("Frame")
-					f.AnchorPoint = V2(0, 0)
-					f.Position = UDim2.fromScale((c0 - 1) / gridN, (r - 1) / gridN)
-					f.Size = UDim2.new((c - c0) / gridN, 1, 1 / gridN, 1)
-					f.BackgroundColor3 = terrainColor(ymax)
-					f.BorderSizePixel = 0
-					f.ZIndex = 1
-					f.Parent = terrainLayer
-					terrainFrames[#terrainFrames + 1] = f
-				else
-					c += 1
-				end
-			end
-		end
-	end
-
-	local rasterizeToken = 0
-	local function rasterizeIncremental(list, gen)
-		rasterizeToken += 1
-		local myToken = rasterizeToken
-		local a = align
-		if not a then return end
-		table.clear(cellY)
-		local ct, st, cx, cz, span = a.ct, a.st, a.cx, a.cz, a.span
-		local cs = (2 * span) / gridN
-		local total = #list
-		local i = 1
-		task.spawn(function()
-			while i <= total do
-				if myToken ~= rasterizeToken or gen ~= buildGen then return end
-				local upper = min(i + RASTER_BATCH - 1, total)
-				for j = i, upper do
-					local part = list[j]
-					if part and part.Parent then
-						local okCF, cf, s = pcall(function() return part.CFrame, part.Size end)
-						if okCF and cf and s then
-							local hx, hy, hz = s.X * 0.5, s.Y * 0.5, s.Z * 0.5
-							local wp = cf.Position
-							local dx, dz = wp.X - cx, wp.Z - cz
-							local mpx = dx * ct - dz * st
-							local mpz = dx * st + dz * ct
-							local rv, uv, lv = cf.RightVector, cf.UpVector, cf.LookVector
-							local rX, rZ = rv.X * ct - rv.Z * st, rv.X * st + rv.Z * ct
-							local uX, uZ = uv.X * ct - uv.Z * st, uv.X * st + uv.Z * ct
-							local lX, lZ = lv.X * ct - lv.Z * st, lv.X * st + lv.Z * ct
-							local ex = abs(rX) * hx + abs(uX) * hy + abs(lX) * hz
-							local ez = abs(rZ) * hx + abs(uZ) * hy + abs(lZ) * hz
-							local topY = wp.Y + abs(rv.Y) * hx + abs(uv.Y) * hy + abs(lv.Y) * hz
-							local c0 = clamp(floor((mpx - ex + span) / cs) + 1, 1, gridN)
-							local c1 = clamp(floor((mpx + ex + span) / cs) + 1, 1, gridN)
-							local r0 = clamp(floor((mpz - ez + span) / cs) + 1, 1, gridN)
-							local r1 = clamp(floor((mpz + ez + span) / cs) + 1, 1, gridN)
-							for r = r0, r1 do
-								local base = (r - 1) * gridN
-								for c = c0, c1 do
-									local idx = base + c
-									local cur = cellY[idx]
-									if not cur or cur < topY then cellY[idx] = topY end
-								end
-							end
-						end
-					end
-				end
-				i = upper + 1
-				task.wait()
-			end
-			if myToken ~= rasterizeToken or gen ~= buildGen then return end
-			terrainDirty = false
-			drawTerrain()
+		local LocalPlayer = Players.LocalPlayer
+		local Camera = Workspace.CurrentCamera
+		Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+			Camera = Workspace.CurrentCamera or Camera
 		end)
-	end
 
-	local function getGenResource(gen)
-		local ok, id = pcall(function() return gen:GetAttribute("Id") end)
-		if not ok or type(id) ~= "string" or #id == 0 then return nil, nil end
-		local owner = id:match("^(.-)_generator$") or id:match("^(.-)_generator_%d+$")
-		if owner then return "iron", owner end
-		if id:match("^(diamond)_") then return "diamond", nil end
-		if id:match("^(emerald)_") then return "emerald", nil end
-	end
+		-- 3. 미니맵 UI 홀더 생성
+		local targetParent = mainapi.gui or LocalPlayer:WaitForChild("PlayerGui")
+		local mapGui = Instance.new("Frame")
+		mapGui.Name = "HarumaMinimap"
+		mapGui.Size = UDim2.fromOffset(170, 170)
+		mapGui.Position = UDim2.new(1, -190, 0, 70)
+		mapGui.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+		mapGui.BackgroundTransparency = 0.25
+		mapGui.BorderSizePixel = 0
+		mapGui.Visible = false
+		mapGui.ClipsDescendants = true
+		mapGui.Parent = targetParent
 
-	local function getGenCountdown(gen)
-		local part = gen.part
-		local label = genTimers[part]
-		local now = os.clock()
-		local nextRetry = genTimerRetry[part]
-		if (not label or not label.Parent) and now >= (nextRetry or 0) then
-			local ok, res = pcall(function()
-				local app = part:FindFirstChild("RoactTree")
-				app = app and app:FindFirstChild("TeamOreGeneratorApp")
-				if not app then return nil end
-				return app:FindFirstChild("Countdown", true) or app:FindFirstChild("Timer", true)
-			end)
-			label = ok and res or nil
-			genTimers[part] = label
-			if not label then genTimerRetry[part] = now + 10 else genTimerRetry[part] = nil end
-		end
-		if not label or not label:IsA("TextLabel") then return nil end
-		local ok2, text = pcall(function() return label.Text end)
-		if not ok2 or type(text) ~= "string" then return nil end
-		local sec = tonumber(text:match("%[([%d%.]+)%]") or text:match("(%d+%.?%d*)"))
-		if sec and sec >= 0 then return math.ceil(sec) end
-	end
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 12)
+		corner.Parent = mapGui
 
-	local function inferGenKindsFallback(gs, teamCount)
-		local expectE, expectD = 2, max(4, teamCount)
-		local total = #gs
-		if total < expectE + expectD then
-			expectE = max(1, floor(expectE * total / (expectE + expectD)))
-			expectD = max(0, total - expectE)
-		end
-		local alreadyE, alreadyD, unknown = 0, 0, {}
-		for _, g in ipairs(gs) do
-			if g.kind == "emerald" then alreadyE += 1
-			elseif g.kind == "diamond" then alreadyD += 1
-			elseif g.kind == "?" then unknown[#unknown + 1] = g end
-		end
-		local needE, needD = max(0, expectE - alreadyE), max(0, expectD - alreadyD)
-		local ranked = {}
-		for i, g in ipairs(unknown) do
-			local dx = g.pos.X - (align and align.cx or 0)
-			local dz = g.pos.Z - (align and align.cz or 0)
-			ranked[i] = { g = g, d = dx * dx + dz * dz }
-		end
-		table.sort(ranked, function(a, b) return a.d < b.d end)
-		local idx = 1
-		for _ = 1, needE do if ranked[idx] then ranked[idx].g.kind = "emerald" ranked[idx].g.confidence = "fallback" idx += 1 end end
-		for _ = 1, needD do if ranked[idx] then ranked[idx].g.kind = "diamond" ranked[idx].g.confidence = "fallback" idx += 1 end end
-		for i = idx, #ranked do ranked[i].g.kind = "iron" ranked[i].g.confidence = "fallback" end
-	end
+		local stroke = Instance.new("UIStroke")
+		stroke.Color = Color3.fromRGB(60, 60, 75)
+		stroke.Thickness = 1.5
+		stroke.Parent = mapGui
 
-	local function genIcon(color, sx, sy)
-		local outer = Instance.new("Frame")
-		outer.AnchorPoint = V2(0.5, 0.5)
-		outer.Size = UDim2.fromOffset(13, 13)
-		outer.Position = UDim2.fromScale(sx, sy)
-		outer.BackgroundColor3 = color
-		outer.Rotation = 45
-		outer.BorderSizePixel = 0
-		outer.ZIndex = 3
-		local glow = Instance.new("UIStroke")
-		glow.Color = color
-		glow.Transparency = 0.55
-		glow.Thickness = 2
-		glow.Parent = outer
-		local inner = Instance.new("Frame")
-		inner.AnchorPoint = V2(0.5, 0.5)
-		inner.Size = UDim2.fromOffset(7, 7)
-		inner.Position = UDim2.fromScale(0.5, 0.5)
-		inner.BackgroundTransparency = 1
-		local line = Instance.new("UIStroke")
-		line.Color = Color3.new(1, 1, 1)
-		line.Transparency = 0.15
-		line.Thickness = 1.4
-		line.Parent = inner
-		inner.Parent = outer
-		outer.Parent = genLayer
-	end
+		-- 헤더 타이틀 바
+		local title = Instance.new("TextLabel")
+		title.Name = "Title"
+		title.Size = UDim2.new(1, 0, 0, 20)
+		title.Position = UDim2.fromOffset(0, 4)
+		title.BackgroundTransparency = 1
+		title.Text = "MINIMAP"
+		title.TextColor3 = Color3.fromRGB(200, 200, 200)
+		title.TextSize = 11
+		title.Font = Enum.Font.GothamBold
+		title.Parent = mapGui
 
-	local function bedIcon(color, sx, sy, deg)
-		local body = Instance.new("Frame")
-		body.AnchorPoint = V2(0.5, 0.5)
-		body.Size = UDim2.fromOffset(15, 20)
-		body.Position = UDim2.fromScale(sx, sy)
-		body.BackgroundColor3 = color
-		body.Rotation = deg
-		body.BorderSizePixel = 0
-		body.ZIndex = 2
-		local corner = Instance.new("UICorner") corner.CornerRadius = UDim.new(0, 4) corner.Parent = body
-		local st = Instance.new("UIStroke") st.Color = Color3.new(1, 1, 1) st.Transparency = 0.45 st.Thickness = 1.4 st.Parent = body
-		local pillow = Instance.new("Frame")
-		pillow.AnchorPoint = V2(0.5, 0.5)
-		pillow.Size = UDim2.new(0.72, 0, 0.22, 0)
-		pillow.Position = UDim2.fromScale(0.5, 0.2)
-		pillow.BackgroundColor3 = color:Lerp(Color3.new(1, 1, 1), 0.45)
-		pillow.BorderSizePixel = 0
-		local pc = Instance.new("UICorner") pc.CornerRadius = UDim.new(0, 2) pc.Parent = pillow
-		pillow.Parent = body
-		body.Parent = bedLayer
-		return body
-	end
+		-- 블립(Blip)들이 위치할 컨테이너
+		local blipContainer = Instance.new("Frame")
+		blipContainer.Name = "Blips"
+		blipContainer.Size = UDim2.fromScale(1, 1)
+		blipContainer.BackgroundTransparency = 1
+		blipContainer.Parent = mapGui
 
-	local function clearGenLayer()
-		if not genLayer then return end
-		for _, ch in ipairs(genLayer:GetChildren()) do pcall(function() ch:Destroy() end) end
-	end
+		-- 중앙 내 위치 마커 (삼각형 형태 느낌의 화살표/점)
+		local myMarker = Instance.new("Frame")
+		myMarker.Name = "SelfMarker"
+		myMarker.Size = UDim2.fromOffset(7, 7)
+		myMarker.AnchorPoint = Vector2.new(0.5, 0.5)
+		myMarker.Position = UDim2.fromScale(0.5, 0.5)
+		myMarker.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+		myMarker.BorderSizePixel = 0
+		myMarker.ZIndex = 5
+		myMarker.Parent = mapGui
 
-	local function clearGenLabels()
-		if genLabelLayer then
-			for _, ch in ipairs(genLabelLayer:GetChildren()) do pcall(function() ch:Destroy() end) end
-		end
-		genLabelCache = {}
-	end
+		local myCorner = Instance.new("UICorner")
+		myCorner.CornerRadius = UDim.new(1, 0)
+		myCorner.Parent = myMarker
 
-	local function rebuildTeamColorMap()
-		teamColorsG_byName = {}
-		for t, c in pairs(teamColorsG) do teamColorsG_byName[normTeam(t.Name)] = c end
-	end
-
-	local function updateGenLabels()
-		if not genLabelLayer or not align then return end
-		if not show_resources.Enabled then
-			for _, lbl in pairs(genLabelCache) do pcall(function() lbl.Visible = false end) end
-			return
-		end
-		for _, g in ipairs(gens) do
-			local lbl = genLabelCache[g]
-			if not lbl or not lbl.Parent then
-				lbl = Instance.new("TextLabel")
-				lbl.AnchorPoint = V2(0.5, 0)
-				lbl.Size = UDim2.fromOffset(56, 10)
-				lbl.BackgroundTransparency = 1
-				lbl.Font = Enum.Font.SourceSansBold
-				lbl.TextSize = 10
-				lbl.TextStrokeTransparency = 0.4
-				lbl.TextStrokeColor3 = Color3.new()
-				lbl.ZIndex = 5
-				lbl.Parent = genLabelLayer
-				genLabelCache[g] = lbl
+		-- 4. 드래그 이동 기능
+		local dragging, dragStart, startPos
+		mapGui.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				dragging = true
+				dragStart = input.Position
+				startPos = mapGui.Position
+				input.Changed:Connect(function()
+					if input.UserInputState == Enum.UserInputState.End then
+						dragging = false
+					end
+				end)
 			end
-			local sx, sy = toMap(g.pos.X, g.pos.Z)
-			lbl.Position = UDim2.new(sx, 0, sy, 8)
-			local txt = ""
-			if show_counts.Enabled then
-				local a = g.stored and g.stored > 0 and tostring(g.stored) or nil
-				local b = g.countdown and g.countdown > 0 and (g.countdown .. "s") or nil
-				if a and b then txt = a .. "·" .. b elseif a then txt = a elseif b then txt = b end
-			end
-			if lbl.Text ~= txt then lbl.Text = txt end
-			local vis = #txt > 0
-			if lbl.Visible ~= vis then lbl.Visible = vis end
-		end
-		local liveSet = {}
-		for _, g in ipairs(gens) do liveSet[g] = true end
-		for g, lbl in pairs(genLabelCache) do
-			if not liveSet[g] then pcall(function() lbl:Destroy() end) genLabelCache[g] = nil end
-		end
-	end
+		end)
 
-	local function drawGenIcons(force)
-		if not genLayer or not align then return end
-		if not show_resources.Enabled then
-			clearGenLayer()
-			clearGenLabels()
-			lastGenSig = "__off__"
-			return
-		end
-		local parts = {}
-		for i = 1, #gens do
-			local g = gens[i]
-			parts[i] = g.kind .. "|" .. tostring(g.owner) .. "|" .. floor(g.pos.X) .. "," .. floor(g.pos.Z)
-		end
-		local sig = table.concat(parts, ";")
-		if not force and sig == lastGenSig then
-			updateGenLabels()
-			return
-		end
-		lastGenSig = sig
-		clearGenLayer()
-		for i = 1, #gens do
-			local g = gens[i]
-			local sx, sy = toMap(g.pos.X, g.pos.Z)
-			if g.kind == "diamond" then genIcon(COL_DIA, sx, sy)
-			elseif g.kind == "emerald" then genIcon(COL_EME, sx, sy)
-			elseif g.kind == "iron" then
-				local color = (g.owner and teamColorsG_byName[normTeam(g.owner)]) or COL_IRON
-				genIcon(color, sx, sy)
-			else
-				place(marker(Color3.fromRGB(150, 150, 150), 8, nil, "diamond", nil, genLayer), sx, sy)
+		UserInputService.InputChanged:Connect(function(input)
+			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+				local delta = input.Position - dragStart
+				mapGui.Position = UDim2.new(
+					startPos.X.Scale,
+					startPos.X.Offset + delta.X,
+					startPos.Y.Scale,
+					startPos.Y.Offset + delta.Y
+				)
 			end
-		end
-		updateGenLabels()
-	end
+		end)
 
-	local function updateDrops(force)
-		if not dropLayer or not align then return end
-		local function clearFrames()
-			if #dropFrames > 0 then
-				for i = 1, #dropFrames do pcall(function() dropFrames[i]:Destroy() end) end
-				dropFrames = {}
+		-- 5. 캐시 및 오브젝트 감지
+		local cachedBeds = {}
+		local cachedGens = {}
+		local blipPool = {}
+
+		local function getBlip(id, color, size, shape)
+			local blip = blipPool[id]
+			if not blip then
+				blip = Instance.new("Frame")
+				blip.Name = tostring(id)
+				blip.AnchorPoint = Vector2.new(0.5, 0.5)
+				blip.BorderSizePixel = 0
+				blip.ZIndex = 3
+
+				local c = Instance.new("UICorner")
+				c.CornerRadius = shape == "square" and UDim.new(0, 2) or UDim.new(1, 0)
+				c.Parent = blip
+
+				blip.Parent = blipContainer
+				blipPool[id] = blip
 			end
+			blip.BackgroundColor3 = color
+			blip.Size = UDim2.fromOffset(size, size)
+			blip.Visible = true
+			return blip
 		end
-		if not show_resources.Enabled then clearFrames() lastDropSig = "" return end
-		local folder = workspace:FindFirstChild("ItemDrops")
-		if not folder then clearFrames() lastDropSig = "" return end
-		local groups, order, sig = {}, {}, {}
-		for _, d in ipairs(folder:GetChildren()) do
-			pcall(function()
-				if d:IsA("BasePart") and (d.Name == "diamond" or d.Name == "emerald") then
-					local p = d.Position
-					if p and p.Y < 50000 and not isNearGen(p.X, p.Y, p.Z) then
-						local kx, kz = floor(p.X / 3 + 0.5), floor(p.Z / 3 + 0.5)
-						local key = d.Name .. "|" .. kx .. "," .. kz
-						if not groups[key] then groups[key] = { name = d.Name, x = p.X, z = p.Z, n = 0 } order[#order + 1] = groups[key] end
-						groups[key].n += 1
+
+		local function scanStaticObjects()
+			table.clear(cachedBeds)
+			table.clear(cachedGens)
+
+			-- BedWars 침대 및 제네레이터 스캔
+			for _, obj in ipairs(Workspace:GetDescendants()) do
+				if not obj:IsA("BasePart") and not obj:IsA("Model") then continue end
+				local name = obj.Name:lower()
+
+				-- 침대 감지
+				if name:find("bed") and not name:find("bedwars") then
+					local part = obj:IsA("BasePart") and obj or obj:FindFirstChildWhichIsA("BasePart")
+					if part then
+						table.insert(cachedBeds, {Part = part, Name = obj.Name})
 					end
 				end
-			end)
-		end
-		for i = 1, #order do
-			local gr = order[i]
-			sig[i] = gr.name .. gr.n .. "@" .. floor(gr.x) .. "," .. floor(gr.z)
-		end
-		table.sort(sig)
-		local ns = table.concat(sig, ";")
-		if not force and ns == lastDropSig then return end
-		lastDropSig = ns
-		clearFrames()
-		for i = 1, #order do
-			local gr = order[i]
-			local sx, sy = toMap(gr.x, gr.z)
-			dropFrames[#dropFrames + 1] = place(marker(gr.name == "diamond" and COL_DIA or COL_EME, 5, 5, "diamond", nil, dropLayer), sx, sy)
-			if gr.n >= 2 then
-				local t = Instance.new("TextLabel")
-				t.AnchorPoint = V2(0.5, 0.5)
-				t.Position = UDim2.fromScale(sx, sy)
-				t.Size = UDim2.fromOffset(26, 12)
-				t.BackgroundTransparency = 1
-				t.Font = Enum.Font.SourceSansBold
-				t.TextSize = 11
-				t.TextColor3 = Color3.new(1, 1, 1)
-				t.TextStrokeTransparency = 0.4
-				t.Text = "x" .. gr.n
-				t.ZIndex = 4
-				t.Parent = dropLayer
-				dropFrames[#dropFrames + 1] = t
-			end
-		end
-	end
 
-	local function updateBeds()
-		for i = 1, #bedMarks do
-			local bm = bedMarks[i]
-			local alive = bm.part:IsDescendantOf(workspace)
-			local want = alive and show_beds.Enabled
-			if bm.body.Visible ~= want then bm.body.Visible = want end
-		end
-	end
-
-	local function teardown()
-		buildGen += 1
-		for i = 1, #conns do pcall(function() conns[i]:Disconnect() end) end
-		table.clear(conns)
-		if gui then pcall(function() gui:Destroy() end) end
-		gui, root, canvas = nil, nil, nil
-		terrainLayer, bedLayer, genLayer, genLabelLayer, dropLayer, hudLayer = nil, nil, nil, nil, nil, nil
-		pmark, bedMarks, dropFrames, terrainFrames, cellY, dropHash = {}, {}, {}, {}, {}, {}
-		genLabelCache = {}
-		lastGenSig, lastDropSig, lastDropChangeSig = "", "", ""
-		dropDirty, dropHashDirty, terrainDirty = false, true, true
-	end
-
-	local function parallelScan(gen, mode, cb)
-		local needBeds = mode ~= "struct"
-		local needGens = mode ~= "struct"
-		local needStruct = mode ~= "fast"
-		task.spawn(function()
-			local okDesc, desc = pcall(function() return workspace:GetDescendants() end)
-			if not okDesc or not desc then cb({}, {}, {}, false) return end
-			local charParts = {}
-			for _, pl in ipairs(P:GetPlayers()) do
-				local ch = pl.Character
-				if ch then for _, cd in ipairs(ch:GetDescendants()) do charParts[cd] = true end end
-			end
-			local total = #desc
-			local chunk = math.ceil(total / SCAN_WORKERS)
-			if chunk <= 0 then chunk = 1 end
-			local slices, done, timedOut, startT = {}, 0, false, os.clock()
-			for w = 1, SCAN_WORKERS do
-				local s0 = (w - 1) * chunk + 1
-				local s1 = min(w * chunk, total)
-				local bucket = { beds = {}, gens = {}, structs = {}, seenGen = {} }
-				slices[w] = bucket
-				task.spawn(function()
-					for i = s0, s1 do
-						if gen ~= buildGen then done += 1 return end
-						if i % SCAN_YIELD == 0 then
-							task.wait()
-							if gen ~= buildGen then done += 1 return end
-							if os.clock() - startT > SCAN_TIMEOUT then timedOut = true done += 1 return end
+				-- 제네레이터 감지 (다이아몬드 / 에메랄드 / 철)
+				if name:find("generator") or name:find("oregenerator") then
+					local part = obj:IsA("BasePart") and obj or obj:FindFirstChildWhichIsA("BasePart")
+					if part then
+						local genType = "Iron"
+						if name:find("diamond") then
+							genType = "Diamond"
+						elseif name:find("emerald") then
+							genType = "Emerald"
 						end
-						local d = desc[i]
-						if d and d.Parent then
-							pcall(function()
-								if needBeds and d:IsA("BasePart") and d.Name:lower():find("bed") then
-									local p, c, l = d.Position, d.Color, d.CFrame.LookVector
-									bucket.beds[#bucket.beds + 1] = { part = d, pos = p, color = c, look = l }
-								end
-								if needGens and d.Name == "GeneratorAdornee" and d:IsA("BasePart") and not bucket.seenGen[d] then
-									bucket.seenGen[d] = true
-									local kind, owner = getGenResource(d)
-									bucket.gens[#bucket.gens + 1] = { part = d, pos = d.Position, kind = kind or "?", owner = owner, level = d:GetAttribute("GeneratorLevel") or 0, confidence = kind and "id" or nil, countdown = nil, stored = 0 }
-								end
-								if needStruct and d:IsA("BasePart") and not charParts[d] then
-									local s = d.Size
-									if s.X >= 2 and s.Z >= 2 and s.X <= 60 and s.Z <= 60 then
-										local cf = d.CFrame
-										local py = cf.Position.Y
-										if py > -50 and py < 200 and d.Transparency < 0.9 then
-											local n = d.Name:lower()
-											if not n:find("bed") then bucket.structs[#bucket.structs + 1] = d end
-										end
+						table.insert(cachedGens, {Part = part, Type = genType})
+					end
+				end
+			end
+		end
+
+		-- 6. GUI 모듈 등록
+		local Minimap
+		Minimap = renderCat:CreateModule({
+			Name = "Minimap",
+			Tooltip = "Displays a real-time radar for players, beds, and generators",
+			Function = function(callback)
+				mapGui.Visible = callback
+				if callback then
+					scanStaticObjects()
+
+					-- 5초마다 전장 침대/제네레이터 정밀 재스캔
+					local lastScan = tick()
+
+					local connection
+					connection = RunService.RenderStepped:Connect(function()
+						if not Minimap.Enabled then
+							connection:Disconnect()
+							return
+						end
+
+						if tick() - lastScan > 5 then
+							lastScan = tick()
+							task.spawn(scanStaticObjects)
+						end
+
+						local myChar = LocalPlayer.Character
+						local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+						if not myRoot then
+							for _, b in pairs(blipPool) do b.Visible = false end
+							return
+						end
+
+						local myPos = myRoot.Position
+						local camCF = Camera.CFrame
+						local rotateMap = Minimap.Options.RotateMap and Minimap.Options.RotateMap.Enabled
+
+						-- 기준 회전각 (카메라 Y축 각도)
+						local _, camYaw, _ = camCF:ToOrientation()
+						local cosYaw = math.cos(-camYaw)
+						local sinYaw = math.sin(-camYaw)
+
+						local radarRadius = (mapGui.AbsoluteSize.X / 2) - 10
+						local mapCenter = Vector2.new(mapGui.AbsoluteSize.X / 2, mapGui.AbsoluteSize.Y / 2)
+						local zoom = Minimap.Options.Zoom and Minimap.Options.Zoom.Value or 1.2
+						local scaleFactor = (radarRadius / 150) * zoom
+
+						-- 모든 활성 블립 가시성 플래그 초기화
+						local activeBlips = {}
+
+						local function updateMarker(id, worldPos, color, size, shape)
+							local offset = worldPos - myPos
+							local dx = offset.X
+							local dz = offset.Z
+
+							if rotateMap then
+								local rx = dx * cosYaw - dz * sinYaw
+								local rz = dx * sinYaw + dz * cosYaw
+								dx = rx
+								dz = rz
+							end
+
+							local screenX = dx * scaleFactor
+							local screenY = dz * scaleFactor
+							local distFromCenter = math.sqrt(screenX * screenX + screenY * screenY)
+
+							-- 미니맵 반경 밖이면 외곽선에 클램프
+							if distFromCenter > radarRadius then
+								local angle = math.atan2(screenY, screenX)
+								screenX = math.cos(angle) * radarRadius
+								screenY = math.sin(angle) * radarRadius
+							end
+
+							local blip = getBlip(id, color, size, shape)
+							blip.Position = UDim2.fromOffset(mapCenter.X + screenX, mapCenter.Y + screenY)
+							activeBlips[id] = true
+						end
+
+						-- A. 플레이어 렌더링
+						if Minimap.Options.ShowPlayers and Minimap.Options.ShowPlayers.Enabled then
+							for _, player in ipairs(Players:GetPlayers()) do
+								if player == LocalPlayer then continue end
+								local char = player.Character
+								local root = char and char:FindFirstChild("HumanoidRootPart")
+								local hum = char and char:FindFirstChildOfClass("Humanoid")
+								if root and hum and hum.Health > 0 then
+									local isTeammate = false
+									if player.Team and LocalPlayer.Team and player.Team == LocalPlayer.Team then
+										isTeammate = true
 									end
+
+									local color = isTeammate and Color3.fromRGB(50, 220, 50) or Color3.fromRGB(240, 50, 50)
+									local blipSize = Minimap.Options.BlipSize and Minimap.Options.BlipSize.Value or 6
+									updateMarker("p_" .. player.Name, root.Position, color, blipSize, "circle")
 								end
-							end)
-						end
-					end
-					done += 1
-				end)
-			end
-			local waited = 0
-			while done < SCAN_WORKERS do
-				task.wait(0.03)
-				waited += 0.03
-				if waited > SCAN_TIMEOUT + 1 then timedOut = true break end
-			end
-			if gen ~= buildGen then return end
-			local allBeds, allGens, allStructs = {}, {}, {}
-			for w = 1, SCAN_WORKERS do
-				local b = slices[w]
-				if b then
-					for _, v in ipairs(b.beds) do allBeds[#allBeds + 1] = v end
-					for _, v in ipairs(b.gens) do allGens[#allGens + 1] = v end
-					for _, v in ipairs(b.structs) do allStructs[#allStructs + 1] = v end
-				end
-			end
-			if needGens then
-				local seen = {}
-				for _, g in ipairs(allGens) do seen[g.part] = true end
-				for _, v in ipairs(CS:GetTagged("Generator")) do
-					if gen ~= buildGen then return end
-					pcall(function()
-						if v:IsA("BasePart") and not seen[v] then
-							seen[v] = true
-							local kind, owner = getGenResource(v)
-							allGens[#allGens + 1] = { part = v, pos = v.Position, kind = kind or "?", owner = owner, level = v:GetAttribute("GeneratorLevel") or 0, confidence = kind and "id" or nil, countdown = nil, stored = 0 }
-						end
-					end)
-				end
-			end
-			cb(allBeds, allGens, allStructs, not timedOut)
-		end)
-	end
-
-	local function teamFromAncestors(part, teamColors)
-		local anc = part
-		while anc and anc ~= workspace do
-			local n = (anc.Name or ""):lower()
-			for t in pairs(teamColors) do
-				local tn = t.Name:lower()
-				if n == tn or n == tn .. "bed" or n == tn .. "team" then return t end
-			end
-			anc = anc.Parent
-		end
-	end
-
-	local function assignBedTeams(beds, teamColors)
-		for i = 1, #beds do
-			local b = beds[i]
-			b.team = teamFromAncestors(b.part, teamColors)
-			if not b.team then
-				local best, bestT = 1e9, nil
-				for t, c in pairs(teamColors) do
-					local dc = (c.R - b.color.R) ^ 2 + (c.G - b.color.G) ^ 2 + (c.B - b.color.B) ^ 2
-					if dc < best then best, bestT = dc, t end
-				end
-				b.team = bestT
-			end
-		end
-	end
-
-	local function on_render()
-		if not root or not root.Parent or not align then return end
-		local absX, absY = max(root.AbsoluteSize.X, 1), max(root.AbsoluteSize.Y, 1)
-		local offX, offY = 14 / absX, 14 / absY
-		local mode = (headingOpt and headingOpt.Value) or "facing"
-		for _, pl in ipairs(P:GetPlayers()) do
-			local m = pmark[pl]
-			local hrp = nil
-			if show_players.Enabled and pl.Team and pl.Team.Name ~= "Spectators" and pl.Character then
-				hrp = pl.Character:FindFirstChild("HumanoidRootPart")
-			end
-			if hrp then
-				m = ensureMark(pl)
-				if not m.ball.Parent and canvas then
-					m.ball.Parent = canvas
-					m.v.Parent = canvas
-				end
-				local sx, sy = toMap(hrp.Position.X, hrp.Position.Z)
-				if abs(sx - m.lastSx) > 0.0005 or abs(sy - m.lastSy) > 0.0005 then
-					m.ball.Position = UDim2.fromScale(sx, sy)
-					m.lastSx, m.lastSy = sx, sy
-				end
-				if not m.ball.Visible then m.ball.Visible = true end
-				local fx, fz
-				if mode == "facing" then
-					local lv = hrp.CFrame.LookVector
-					local rfx, rfz = rotDir(lv.X, lv.Z)
-					local mag = sqrt(rfx * rfx + rfz * rfz)
-					if mag > 1e-3 then fx, fz = rfx / mag, rfz / mag m.lastFx, m.lastFz = fx, fz else fx, fz = m.lastFx, m.lastFz end
-				else
-					local v = hrp.AssemblyLinearVelocity
-					local vx, vz = v.X, v.Z
-					if vx * vx + vz * vz < 4 then
-						fx, fz = m.lastFx, m.lastFz
-					else
-						local rfx, rfz = rotDir(vx, vz)
-						local mag = sqrt(rfx * rfx + rfz * rfz)
-						fx, fz = rfx / mag, rfz / mag
-						m.lastFx, m.lastFz = fx, fz
-					end
-				end
-				local target = math.deg(math.atan2(fx, -fz))
-				local d = ((target - m.rot + 540) % 360) - 180
-				m.rot = m.rot + d * 0.35
-				local ox2, oy2 = fx * offX, fz * offY
-				if abs(ox2 - m.lastOffX) > 0.0005 or abs(oy2 - m.lastOffY) > 0.0005 then
-					m.v.Position = UDim2.fromScale(sx + ox2, sy + oy2)
-					m.lastOffX, m.lastOffY = ox2, oy2
-				end
-				if abs(m.v.Rotation - m.rot) > 0.1 then m.v.Rotation = m.rot end
-				if not m.v.Visible then m.v.Visible = true end
-			elseif m then
-				if m.ball.Visible then m.ball.Visible = false end
-				if m.v.Visible then m.v.Visible = false end
-			end
-		end
-	end
-
-	local function clampToScreen(x, y, w, h)
-		local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or V2(1920, 1080)
-		local maxX, maxY = max(vp.X - w * 0.25, 0), max(vp.Y - h * 0.25, 0)
-		return clamp(x, -w * 0.75, maxX), clamp(y, 0, maxY)
-	end
-
-	local function buildGui()
-		if gui and gui.Parent then return true end
-		local pg = nil
-		pcall(function() pg = (gethui and gethui()) or game:GetService("CoreGui") end)
-		if not pg then pg = P.LocalPlayer:FindFirstChildOfClass("PlayerGui") end
-		if not pg then return false end
-
-		local ok, err = pcall(function()
-			gui = Instance.new("ScreenGui")
-			gui.Name = "VapeMinimap"
-			gui.ResetOnSpawn = false
-			gui.DisplayOrder = 50
-			gui.Parent = pg
-
-			root = Instance.new("Frame")
-			root.Size = UDim2.fromOffset(260, 260)
-			root.Position = UDim2.new(0.72, 0, 0.12, 0)
-			root.BackgroundColor3 = MAIN
-			root.BackgroundTransparency = 0.08
-			root.BorderSizePixel = 0
-			root.Active = true
-			root.Parent = gui
-
-			local rc = Instance.new("UICorner") rc.CornerRadius = UDim.new(0, 5) rc.Parent = root
-			local rs = Instance.new("UIStroke") rs.Color = STROKE rs.Thickness = 1 rs.ApplyStrokeMode = Enum.ApplyStrokeMode.Border rs.Parent = root
-
-			local header = Instance.new("Frame") header.Size = UDim2.new(1, 0, 0, 28) header.BackgroundColor3 = MAIN_DARK header.BorderSizePixel = 0 header.Parent = root
-			local hc = Instance.new("UICorner") hc.CornerRadius = UDim.new(0, 5) hc.Parent = header
-			local hfix = Instance.new("Frame") hfix.Size = UDim2.new(1, 0, 0, 5) hfix.Position = UDim2.new(0, 0, 1, -5) hfix.BackgroundColor3 = MAIN_DARK hfix.BorderSizePixel = 0 hfix.Parent = header
-			local ac = Instance.new("Frame") ac.Size = UDim2.fromOffset(2, 14) ac.Position = UDim2.fromOffset(8, 7) ac.BackgroundColor3 = ACCENT ac.BorderSizePixel = 0 ac.Parent = header
-			local abc = Instance.new("UICorner") abc.CornerRadius = UDim.new(1, 0) abc.Parent = ac
-			local tl = Instance.new("TextLabel") tl.Size = UDim2.new(1, -160, 1, 0) tl.Position = UDim2.fromOffset(18, 0) tl.BackgroundTransparency = 1
-			tl.Text = "Minimap" tl.TextXAlignment = Enum.TextXAlignment.Left tl.TextColor3 = TEXT tl.TextSize = 13 tl.Font = Enum.Font.GothamSemibold tl.Parent = header
-			local dv = Instance.new("Frame") dv.Size = UDim2.new(1, 0, 0, 1) dv.Position = UDim2.new(0, 0, 1, -1) dv.BackgroundColor3 = STROKE dv.BorderSizePixel = 0 dv.Parent = header
-
-			canvas = Instance.new("Frame")
-			canvas.Size = UDim2.new(1, 0, 1, -28)
-			canvas.Position = UDim2.fromOffset(0, 28)
-			canvas.BackgroundTransparency = 1
-			canvas.ClipsDescendants = true
-			canvas.Parent = root
-
-			local function makeLayer(z)
-				local f = Instance.new("Frame")
-				f.Size = UDim2.fromScale(1, 1)
-				f.BackgroundTransparency = 1
-				f.ZIndex = z
-				f.Parent = canvas
-				return f
-			end
-
-			terrainLayer, bedLayer, genLayer, genLabelLayer, dropLayer, hudLayer = makeLayer(1), makeLayer(2), makeLayer(3), makeLayer(4), makeLayer(5), makeLayer(10)
-			local nd = Instance.new("Frame") nd.Name = "NorthDot" nd.AnchorPoint = V2(0.5, 0.5) nd.Size = UDim2.fromOffset(4, 4) nd.BackgroundColor3 = ACCENT nd.BorderSizePixel = 0 nd.ZIndex = 8 nd.Parent = hudLayer
-			local ndc = Instance.new("UICorner") ndc.CornerRadius = UDim.new(1, 0) ndc.Parent = nd
-
-			local blockDrag = false
-			local function makeHeaderToggle(offsetRight, label, ref, onChanged)
-				local btn = Instance.new("TextButton")
-				btn.Size = UDim2.fromOffset(20, 20)
-				btn.Position = UDim2.new(1, offsetRight, 0, 4)
-				btn.BackgroundColor3 = MAIN_LIGHT
-				btn.BackgroundTransparency = 0.5
-				btn.BorderSizePixel = 0
-				btn.Text = label
-				btn.TextColor3 = ref.Enabled and ACCENT or TEXT_DIM
-				btn.TextSize = 9
-				btn.Font = Enum.Font.GothamBold
-				btn.AutoButtonColor = false
-				btn.ZIndex = 6
-				btn.Parent = header
-				local bc = Instance.new("UICorner") bc.CornerRadius = UDim.new(0, 3) bc.Parent = btn
-				btn.MouseEnter:Connect(function() btn.BackgroundTransparency = 0.2 btn.TextColor3 = TEXT end)
-				btn.MouseLeave:Connect(function() btn.BackgroundTransparency = 0.5 btn.TextColor3 = ref.Enabled and ACCENT or TEXT_DIM end)
-				btn.MouseButton1Click:Connect(function()
-					ref.Enabled = not ref.Enabled
-					btn.TextColor3 = ref.Enabled and ACCENT or TEXT_DIM
-					if onChanged then onChanged() end
-				end)
-				btn.InputBegan:Connect(function(input) if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then blockDrag = true end end)
-				btn.InputEnded:Connect(function(input) if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then blockDrag = false end end)
-				return btn
-			end
-
-			makeHeaderToggle(-26, "T", show_terrain, function() if show_terrain.Enabled then refreshTerrain(true) else drawTerrain() end end)
-			makeHeaderToggle(-50, "B", show_beds, function() updateBeds() end)
-			makeHeaderToggle(-74, "R", show_resources, function() drawGenIcons(true) dropDirty = true end)
-			makeHeaderToggle(-98, "P", show_players, function() end)
-			makeHeaderToggle(-122, "C", show_counts, function() updateGenLabels() end)
-
-			local edgeHandles = {}
-			local function makeHandle(edge, size, pos)
-				local b = Instance.new("TextButton") b.Size = size b.Position = pos b.BackgroundTransparency = 1 b.BorderSizePixel = 0 b.Text = "" b.AutoButtonColor = false b.ZIndex = 20 b.Parent = root
-				edgeHandles[edge] = b
-			end
-			makeHandle("l", UDim2.new(0, 6, 1, 0), UDim2.new(0, 0, 0, 0))
-			makeHandle("r", UDim2.new(0, 6, 1, 0), UDim2.new(1, -6, 0, 0))
-			makeHandle("t", UDim2.new(1, 0, 0, 6), UDim2.new(0, 0, 0, 0))
-			makeHandle("b", UDim2.new(1, 0, 0, 6), UDim2.new(0, 0, 1, -6))
-			makeHandle("tl", UDim2.new(0, 10, 0, 10), UDim2.new(0, 0, 0, 0))
-			makeHandle("tr", UDim2.new(0, 10, 0, 10), UDim2.new(1, -10, 0, 0))
-			makeHandle("bl", UDim2.new(0, 10, 0, 10), UDim2.new(0, 0, 1, -10))
-			makeHandle("br", UDim2.new(0, 10, 0, 10), UDim2.new(1, -10, 1, -10))
-
-			local grip = Instance.new("TextButton") grip.Size = UDim2.fromOffset(14, 14) grip.Position = UDim2.new(1, -16, 1, -16) grip.BackgroundTransparency = 1 grip.BorderSizePixel = 0 grip.Text = "" grip.AutoButtonColor = false grip.ZIndex = 21 grip.Parent = root
-			for dx = 0, 1 do
-				for dy = 0, 1 do
-					local dot = Instance.new("Frame") dot.Size = UDim2.fromOffset(2, 2) dot.Position = UDim2.fromOffset(3 + dx * 5, 3 + dy * 5) dot.BackgroundColor3 = TEXT_DIM dot.BorderSizePixel = 0 dot.ZIndex = 21
-					local dc = Instance.new("UICorner") dc.CornerRadius = UDim.new(1, 0) dc.Parent = dot dot.Parent = grip
-				end
-			end
-
-			local dragging = false
-			local dragStart, dragPosAbs
-			local resizeEdge = nil
-			local rsStart, rsSize, rsAbs, rsAspect
-			local dragThreshold, pendingDrag, pendingStartPos = 3, false, nil
-
-			local function beginResize(edge, input)
-				dragging = false
-				resizeEdge = edge
-				rsStart = input.Position
-				rsSize = root.AbsoluteSize
-				rsAbs = root.AbsolutePosition
-				rsAspect = rsSize.X / max(rsSize.Y, 1)
-			end
-
-			conns[#conns + 1] = header.InputBegan:Connect(function(input)
-				if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-					if blockDrag then return end
-					pendingDrag = true
-					pendingStartPos = input.Position
-					dragPosAbs = root.AbsolutePosition
-				end
-			end)
-
-			for edge, b in pairs(edgeHandles) do
-				conns[#conns + 1] = b.InputBegan:Connect(function(input)
-					if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then beginResize(edge, input) end
-				end)
-			end
-
-			conns[#conns + 1] = grip.InputBegan:Connect(function(input)
-				if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then beginResize("br", input) end
-			end)
-
-			conns[#conns + 1] = UIS.InputChanged:Connect(function(input)
-				if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then return end
-				if pendingDrag then
-					local dx, dy = input.Position.X - pendingStartPos.X, input.Position.Y - pendingStartPos.Y
-					if dx * dx + dy * dy > dragThreshold * dragThreshold then dragging = true dragStart = pendingStartPos pendingDrag = false end
-				end
-				if dragging and dragPosAbs then
-					local de = input.Position - dragStart
-					local ax, ay = clampToScreen(dragPosAbs.X + de.X, dragPosAbs.Y + de.Y, root.AbsoluteSize.X, root.AbsoluteSize.Y)
-					root.Position = UDim2.fromOffset(ax, ay)
-				end
-				if resizeEdge then
-					local de = input.Position - rsStart
-					local dx, dy = de.X, de.Y
-					local e = resizeEdge
-					local dW, dH = 0, 0
-					if e:find("r") then dW = dx elseif e:find("l") then dW = -dx end
-					if e:find("b") then dH = dy elseif e:find("t") then dH = -dy end
-					local isCorner = (e == "tl" or e == "tr" or e == "bl" or e == "br")
-					local newW, newH
-					if isCorner then
-						local mag = max(abs(dW), abs(dH))
-						local sign = (dW ~= 0 and dW or dH)
-						if sign < 0 then mag = -mag end
-						if rsAspect >= 1 then newW = rsSize.X + mag newH = newW / rsAspect else newH = rsSize.Y + mag newW = newH * rsAspect end
-					elseif e == "l" or e == "r" then
-						newW = rsSize.X + dW newH = newW / rsAspect
-					else
-						newH = rsSize.Y + dH newW = newH * rsAspect
-					end
-					if rsAspect >= 1 then newW = max(MIN_SIZE, newW) newH = newW / rsAspect else newH = max(MIN_SIZE, newH) newW = newH * rsAspect end
-					local x, y = rsAbs.X, rsAbs.Y
-					if e:find("l") then x = rsAbs.X + (rsSize.X - newW) end
-					if e:find("t") then y = rsAbs.Y + (rsSize.Y - newH) end
-					local ax, ay = clampToScreen(x, y, newW, newH)
-					root.Position = UDim2.fromOffset(ax, ay)
-					root.Size = UDim2.fromOffset(newW, newH)
-				end
-			end)
-
-			conns[#conns + 1] = UIS.InputEnded:Connect(function(input)
-				if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-					dragging = false
-					resizeEdge = nil
-					pendingDrag = false
-				end
-			end)
-		end)
-
-		return ok
-	end
-
-	refreshTerrain = function(force)
-		if not align then return end
-		if not force and not terrainDirty then return end
-		local gen = buildGen
-		parallelScan(gen, "struct", function(_, _, structures, complete)
-			if gen ~= buildGen then return end
-			if not complete then return end
-			rasterizeIncremental(structures, gen)
-		end)
-	end
-
-	local function build()
-		-- 즉시 GUI 생성 (지형 스캔 대기 없이 창 팝업)
-		buildGui()
-
-		local gen = buildGen
-		parallelScan(gen, "full", function(beds, gs, structures, complete)
-			if gen ~= buildGen then return end
-			gens = gs
-
-			local teamColors = {}
-			local teamCount = 0
-			for _, t in ipairs(T:GetTeams()) do
-				pcall(function() teamColors[t] = t.TeamColor.Color end)
-				teamCount += 1
-			end
-			teamColorsG = teamColors
-			rebuildTeamColorMap()
-			assignBedTeams(beds, teamColors)
-
-			local myBed = nil
-			bedColorByTeam = {}
-			local myTeam = P.LocalPlayer.Team
-			for i = 1, #beds do
-				local b = beds[i]
-				if b.team then bedColorByTeam[b.team] = b.color end
-				if myTeam and b.team and b.team == myTeam then myBed = b end
-			end
-
-			local minx, maxx, minz, maxz = 1e9, -1e9, 1e9, -1e9
-			for i = 1, #beds do
-				local p = beds[i].pos
-				if p.X < minx then minx = p.X end if p.X > maxx then maxx = p.X end
-				if p.Z < minz then minz = p.Z end if p.Z > maxz then maxz = p.Z end
-			end
-			for i = 1, #gens do
-				local p = gens[i].pos
-				if p.X < minx then minx = p.X end if p.X > maxx then maxx = p.X end
-				if p.Z < minz then minz = p.Z end if p.Z > maxz then maxz = p.Z end
-			end
-
-			-- 침대나 발전기가 없더라도 내 플레이어 위치를 기반으로 맵 정렬 폴백
-			local hrp = P.LocalPlayer.Character and P.LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-			local ppos = hrp and hrp.Position or Vector3.new(0, 0, 0)
-			if minx == 1e9 then
-				minx, maxx, minz, maxz = ppos.X - 150, ppos.X + 150, ppos.Z - 150, ppos.Z + 150
-			end
-
-			local cx, cz = (minx + maxx) * 0.5, (minz + maxz) * 0.5
-			local theta
-			if myBed then
-				theta = math.atan2(myBed.pos.X - cx, myBed.pos.Z - cz)
-				saveAlign({ job = game.JobId, theta = theta, cx = cx, cz = cz })
-			else
-				local c = loadAlign()
-				if c then theta, cx, cz = c.theta, c.cx, c.cz end
-			end
-			if not theta then theta = 0 end
-
-			align = { theta = theta, ct = math.cos(theta), st = math.sin(theta), cx = cx, cz = cz, span = 1 }
-			local a = align
-			local function acc(x, z)
-				local dx, dz = x - cx, z - cz
-				local ex = max(abs(dx * a.ct - dz * a.st), abs(dx * a.st + dz * a.ct))
-				if ex > a.span then a.span = ex end
-			end
-
-			for i = 1, #beds do acc(beds[i].pos.X, beds[i].pos.Z) end
-			for i = 1, #gens do acc(gens[i].pos.X, gens[i].pos.Z) end
-			if a.span < 50 then a.span = 120 end
-			a.span += 20
-
-			inferGenKindsFallback(gens, teamCount)
-			rebuildDropHash()
-
-			for i = 1, #gens do
-				local g = gens[i]
-				g.stored = tallyAt(g.pos.X, g.pos.Y, g.pos.Z, g.kind)
-				g.countdown = getGenCountdown(g)
-			end
-
-			if gen ~= buildGen then return end
-
-			do
-				local dot = hudLayer and hudLayer:FindFirstChild("NorthDot")
-				if dot then
-					local nx, nz = rotDir(0, -1)
-					dot.Position = UDim2.fromScale(0.5 + nx * 0.46, 0.5 + nz * 0.46)
-				end
-			end
-
-			drawGenIcons(true)
-
-			for i = 1, #beds do
-				local b = beds[i]
-				local sx, sy = toMap(b.pos.X, b.pos.Z)
-				local rx, rz = rotDir(b.look.X, b.look.Z)
-				local deg = math.deg(math.atan2(rx, -rz))
-				bedMarks[#bedMarks + 1] = { part = b.part, body = bedIcon(b.color, sx, sy, deg) }
-			end
-			updateBeds()
-
-			if complete then rasterizeIncremental(structures, gen) else terrainDirty = true end
-			updateDrops(true)
-
-			local dropFolder = workspace:FindFirstChild("ItemDrops")
-			if dropFolder then
-				local function markDirty() dropDirty = true end
-				conns[#conns + 1] = dropFolder.ChildAdded:Connect(markDirty)
-				conns[#conns + 1] = dropFolder.ChildRemoved:Connect(markDirty)
-			end
-
-			local blocks = workspace:FindFirstChild("Blocks")
-			if blocks then
-				local queued = false
-				local function queue()
-					if queued then return end
-					queued = true
-					task.delay(0.6, function()
-						queued = false
-						if gen ~= buildGen then return end
-						terrainDirty = true
-						if show_terrain.Enabled then refreshTerrain(true) end
-					end)
-				end
-				conns[#conns + 1] = blocks.ChildAdded:Connect(queue)
-				conns[#conns + 1] = blocks.ChildRemoved:Connect(queue)
-			end
-
-			conns[#conns + 1] = P.PlayerRemoving:Connect(function(pl)
-				local m = pmark[pl]
-				if m then
-					pmark[pl] = nil
-					pcall(function() m.ball:Destroy() end)
-					pcall(function() m.v:Destroy() end)
-				end
-			end)
-
-			conns[#conns + 1] = RS.Heartbeat:Connect(function()
-				if gen ~= buildGen then return end
-				on_render()
-			end)
-
-			task.spawn(function()
-				local lastSync, genIdx = 0, 1
-				while true do
-					task.wait(0.5)
-					if gen ~= buildGen or not gui or not gui.Parent then break end
-					local curSig = computeDropSig()
-					if curSig ~= lastDropChangeSig then lastDropChangeSig = curSig dropHashDirty = true dropDirty = true end
-					if dropDirty then dropDirty = false dropHashDirty = true pcall(function() rebuildDropHash() updateDrops() end) end
-					pcall(updateBeds)
-					for pl, m in pairs(pmark) do
-						local c = colorFor(pl)
-						if m.ball.BackgroundColor3 ~= c then m.ball.BackgroundColor3 = c end
-					end
-					local now = os.clock()
-					if now - lastSync > 2 then
-						lastSync = now
-						if dropHashDirty then rebuildDropHash() end
-						local n = #gens
-						for _ = 1, min(5, n) do
-							if genIdx > n then genIdx = 1 break end
-							local g = gens[genIdx]
-							if g then
-								local ns = tallyAt(g.pos.X, g.pos.Y, g.pos.Z, g.kind)
-								if ns ~= g.stored then g.stored = ns end
-								g.countdown = getGenCountdown(g)
 							end
-							genIdx += 1
 						end
-						if show_counts.Enabled then updateGenLabels() end
+
+						-- B. 침대 렌더링
+						if Minimap.Options.ShowBeds and Minimap.Options.ShowBeds.Enabled then
+							for idx, bedData in ipairs(cachedBeds) do
+								if bedData.Part and bedData.Part.Parent then
+									updateMarker("bed_" .. idx, bedData.Part.Position, Color3.fromRGB(255, 60, 180), 7, "square")
+								end
+							end
+						end
+
+						-- C. 제네레이터 렌더링
+						if Minimap.Options.ShowGens and Minimap.Options.ShowGens.Enabled then
+							for idx, genData in ipairs(cachedGens) do
+								if genData.Part and genData.Part.Parent then
+									local genColor = Color3.fromRGB(200, 200, 200)
+									if genData.Type == "Diamond" then
+										genColor = Color3.fromRGB(30, 200, 255)
+									elseif genData.Type == "Emerald" then
+										genColor = Color3.fromRGB(30, 255, 100)
+									end
+									updateMarker("gen_" .. idx, genData.Part.Position, genColor, 5, "square")
+								end
+							end
+						end
+
+						-- 갱신되지 않은 블립 비활성화
+						for id, blip in pairs(blipPool) do
+							if not activeBlips[id] then
+								blip.Visible = false
+							end
+						end
+					end)
+
+					table.insert(Minimap.Connections, connection)
+				else
+					for _, b in pairs(blipPool) do
+						b.Visible = false
 					end
 				end
-			end)
-		end)
+			end
+		})
+
+		-- 7. 하위 옵션 컴포넌트 생성
+		Minimap:CreateSlider({
+			Name = "Zoom",
+			Min = 0.5,
+			Max = 2.5,
+			Decimal = 10,
+			Default = 1.2,
+			Tooltip = "Minimap zoom factor"
+		})
+
+		Minimap:CreateSlider({
+			Name = "BlipSize",
+			Min = 4,
+			Max = 10,
+			Decimal = 1,
+			Default = 6,
+			Tooltip = "Size of player blips on radar"
+		})
+
+		Minimap:CreateToggle({
+			Name = "RotateMap",
+			Default = true,
+			Tooltip = "Rotate the minimap based on camera yaw"
+		})
+
+		Minimap:CreateToggle({
+			Name = "ShowPlayers",
+			Default = true,
+			Tooltip = "Show teammates and enemy players"
+		})
+
+		Minimap:CreateToggle({
+			Name = "ShowBeds",
+			Default = true,
+			Tooltip = "Show bed locations on radar"
+		})
+
+		Minimap:CreateToggle({
+			Name = "ShowGens",
+			Default = true,
+			Tooltip = "Show Diamond and Emerald generators"
+		})
 	end
 
-	minimap_toggle_cb = function(enabled)
-		minimap_active = enabled
-		if enabled then
-			build()
-		else
-			teardown()
-		end
-	end
-
-	return handle
+	task.spawn(initMinimap, ...)
+	return initMinimap
 end
-
-return module
