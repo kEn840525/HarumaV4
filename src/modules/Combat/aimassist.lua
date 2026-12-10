@@ -1,226 +1,303 @@
--- src/modules/combat/aimassist.lua
--- HarumaV4 AimAssist Module (Melee Swing Only)
+--!nocheck
+-- Extracted module factory. Dependencies are supplied by the repository loader.
+return function(deps)
+local helpers    = deps.helpers
+local profiler   = deps.profiler
+local env        = deps.env
+local services   = deps.services
+local notify     = deps.notify
+local config     = deps.config
+local store      = deps.store
+local wallcheck  = deps.wallcheck
+local entity     = deps.entity
+local remotes    = deps.remotes
+local hotbar     = deps.hotbar
+local prediction = deps.prediction
+local draw       = deps.draw
+local guidraw    = deps.guidraw
+local icons      = deps.icons
+local core       = deps.core
 
-return function(...)
-	local outerArgs = {...}
-	local isLoaded = false
+local module_aimassist = (function()
+local Helpers = helpers
+local body_parts = { "UpperTorso", "Torso", "HumanoidRootPart" }
+local head_parts = { "Head" }
 
-	local function initAimAssist(Advance, handle)
-		if isLoaded then return end
+return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
+local run_service = game:GetService("RunService")
+local input_service = game:GetService("UserInputService")
+local players_service = game:GetService("Players")
 
-		-- 1. Haruma mainapi 및 Combat 카테고리 탐색
-		local mainapi = shared.vape
-		if not (mainapi and mainapi.Categories) then
-			if type(Advance) == "table" and Advance.Categories then
-				mainapi = Advance
-			elseif type(outerArgs[1]) == "table" and outerArgs[1].Categories then
-				mainapi = outerArgs[1]
-			elseif type(outerArgs[1]) == "table" and outerArgs[1].gui and outerArgs[1].gui.Categories then
-				mainapi = outerArgs[1].gui
-			end
-		end
+local targets = handle:CreateTargets({
+    Players = true,
+    NPCs = true,
+    Walls = false,
+    Invisible = false,
+    Tooltip = "Ignore invisible, behind walls",
+})
 
-		if not (mainapi and mainapi.Categories and mainapi.Categories.Combat) then
-			return
-		end
+local aim_part = handle:CreateDropdown({
+    Name = "Aim part",
+    Default = "Body",
+    List = { "Body", "Head" },
+    Tooltip = "Body hitbox or head area",
+})
 
-		local combatCat = mainapi.Categories.Combat
-		isLoaded = true
+local max_angle = handle:CreateSlider({
+    Name = "Max angle",
+    Min = 1,
+    Max = 360,
+    Default = 180,
+    Suffix = "deg",
+    Tooltip = "Lock angle, 180+ locks everything",
+})
 
-		-- 2. 필수 서비스 캐싱
-		local Players = cloneref(game:GetService("Players"))
-		local RunService = cloneref(game:GetService("RunService"))
-		local UserInputService = cloneref(game:GetService("UserInputService"))
-		local Workspace = cloneref(game:GetService("Workspace"))
+local distance = handle:CreateSlider({
+    Name = "Distance",
+    Min = 1,
+    Max = 30,
+    Default = 15,
+    Suffix = function() return "studs" end,
+    Tooltip = "Maximum target distance",
+})
 
-		local LocalPlayer = Players.LocalPlayer
-		local Camera = Workspace.CurrentCamera
-		Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
-			Camera = Workspace.CurrentCamera or Camera
-		end)
+local shake = handle:CreateSlider({
+    Name = "Shake",
+    Min = 0,
+    Max = 100,
+    Default = 0,
+    Tooltip = "Random jitter to simulate",
+})
 
-		-- 3. 근접 무기 키워드 및 상태 판별 함수
-		local meleeKeywords = {
-			"sword", "blade", "dagger", "scythe", "hammer",
-			"dao", "axe", "stick", "rageblade", "baton"
-		}
+local limit_to_items = handle:CreateToggle({
+    Name = "Limit to items",
+    Default = true,
+    Tooltip = "On: sword swings only, off: always aim",
+})
 
-		local function isHoldingMeleeTool()
-			local char = LocalPlayer.Character
-			if not (char and char.Parent) then return false end
-			local tool = char:FindFirstChildOfClass("Tool")
-			if not tool then return false end
-			local name = tool.Name:lower()
-			for _, kw in ipairs(meleeKeywords) do
-				if name:find(kw) then return true end
-			end
-			return false
-		end
+local team_check = handle:CreateToggle({
+    Name = "Team check",
+    Default = true,
+    Tooltip = "Never aim at players on your own team",
+})
 
-		local function isSwingingMelee()
-			if not isHoldingMeleeTool() then return false end
+local priority = handle:CreateDropdown({
+    Name = "Priority",
+    Default = "Players",
+    List = { "Players", "NPCs" },
+    Tooltip = "Which type to target first",
+})
 
-			-- 조건 A: 마우스 좌클릭 누름 상태
-			if UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
-				return true
-			end
+local target_mode = handle:CreateDropdown({
+    Name = "Target mode",
+    Default = "Distance",
+    List = { "Distance", "Mouse" },
+    Tooltip = "How to prioritize targets",
+})
 
-			-- 조건 B: 캐릭터의 공격 휘두르기 애니메이션 재생 상태
-			local char = LocalPlayer.Character
-			local hum = char and char:FindFirstChildOfClass("Humanoid")
-			local animator = hum and hum:FindFirstChildOfClass("Animator")
-			if animator then
-				for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
-					local anim = track.Animation
-					local animName = tostring(anim and anim.Name or ""):lower()
-					if animName:find("swing") or animName:find("attack") or animName:find("slash") or animName:find("sword") then
-						return true
-					end
-				end
-			end
+local RENDER_STEP = "hv4_aimassist_lock"
+local SEARCH_INTERVAL = 0.05
+local last_target = nil
+local last_search_at = 0
 
-			return false
-		end
+local function is_focused_text(): boolean
+    return input_service:GetFocusedTextBox() ~= nil
+end
 
-		-- 4. GUI 모듈 등록
-		local AimAssist
-		AimAssist = combatCat:CreateModule({
-			Name = "AimAssist",
-			Tooltip = "Smoothly aims at targets only when swinging melee weapons",
-			Function = function(callback)
-				if callback then
-					RunService:BindToRenderStep("HarumaAimLock", Enum.RenderPriority.Camera.Value + 1, function(dt)
-						-- 칼을 들고 휘두르는 중이 아니라면 에임 조준 완전 스킵
-						if not isSwingingMelee() then return end
+local function is_attacking(): boolean
+    if input_service:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+        return true
+    end
+    if input_service.TouchEnabled and not input_service.MouseEnabled then
+        return true
+    end
+    return false
+end
 
-						local myChar = LocalPlayer.Character
-						local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
-						if not (myChar and myRoot) then return end
+local function get_aim_position(target): Vector3?
+    local character = target.character
+    if character then
+        local names = aim_part.Value == "Head" and head_parts or body_parts
+        for _, name in ipairs(names) do
+            local part = character:FindFirstChild(name)
+            if part and part:IsA("BasePart") then
+                return part.Position
+            end
+        end
+    end
+    return target.root_position
+end
 
-						local camCF = Camera.CFrame
-						local camPos = camCF.Position
-						local camLook = camCF.LookVector
+local function is_valid_target(target): boolean
+    if not target or not target.root_position then return false end
+    local character = target.character
+    if character and not character.Parent then return false end
+    return true
+end
 
-						local bestTargetPart = nil
-						local lowestMetric = math.huge
+local function is_own_team(target): boolean
+    if not team_check.Enabled then return false end
+    local character = target and target.character
+    if not character then return false end
+    local player = players_service:GetPlayerFromCharacter(character)
+    local lp = players_service.LocalPlayer
+    if not player or not lp then return false end
+    if player.Team == nil or lp.Team == nil then return false end
+    return player.Team == lp.Team
+end
 
-						-- 타겟 선별 루프
-						for _, player in ipairs(Players:GetPlayers()) do
-							if player == LocalPlayer then continue end
+local function search_single(players_flag: boolean, npcs_flag: boolean): any
+    if not entity then return nil end
+    local ok, result = pcall(function()
+        return entity:single({
+            range = distance.Value,
+            part = "RootPart",
+            flags = {
+                players = players_flag,
+                npcs = npcs_flag,
+                walls = (targets.Walls and targets.Walls.Enabled) == true,
+                invisible = not ((targets.Invisible and targets.Invisible.Enabled) == true),
+            },
+            sort = target_mode.Value or "Distance",
+        })
+    end)
+    if ok then return result end
+    return nil
+end
 
-							-- 팀 체크
-							if AimAssist.Options.TeamCheck and AimAssist.Options.TeamCheck.Enabled then
-								if player.Team and LocalPlayer.Team and player.Team == LocalPlayer.Team then continue end
-								if player.TeamColor and LocalPlayer.TeamColor and player.TeamColor == LocalPlayer.TeamColor then continue end
-							end
+local function run_search(): any
+    local players_on = (targets.Players and targets.Players.Enabled) == true
+    local npcs_on = (targets.NPCs and targets.NPCs.Enabled) == true
+    if not players_on and not npcs_on then return nil end
+    if players_on and npcs_on then
+        if priority.Value == "NPCs" then
+            return search_single(false, true) or search_single(true, false)
+        end
+        return search_single(true, false) or search_single(false, true)
+    end
+    return search_single(players_on, npcs_on)
+end
 
-							local targetChar = player.Character
-							if not (targetChar and targetChar.Parent) then continue end
+local function get_target(): any
+    local now = os.clock()
+    if last_target then
+        if is_valid_target(last_target) and not is_own_team(last_target) then
+            local lp = players_service.LocalPlayer
+            local lp_char = lp and lp.Character
+            local lp_hrp = lp_char and lp_char:FindFirstChild("HumanoidRootPart")
+            if lp_hrp then
+                local dist = (last_target.root_position - lp_hrp.Position).Magnitude
+                if dist <= distance.Value then
+                    return last_target
+                end
+            end
+        end
+        last_target = nil
+    end
+    if now - last_search_at < SEARCH_INTERVAL then
+        return nil
+    end
+    last_search_at = now
+    local target = run_search()
+    if target and is_valid_target(target) and not is_own_team(target) then
+        last_target = target
+        return target
+    end
+    return nil
+end
 
-							local targetHum = targetChar:FindFirstChildOfClass("Humanoid")
-							local targetRoot = targetChar:FindFirstChild("HumanoidRootPart")
-							if not (targetHum and targetHum.Health > 0 and targetRoot) then continue end
+local function evaluate(delta: number, camera: any, lp_hrp: BasePart): boolean
+    if is_focused_text() then return false end
+    if limit_to_items.Enabled then
+        if not is_attacking() then return false end
+        if store then
+            local snap = store:get()
+            if not snap or not snap.hand or snap.hand.toolType ~= "sword" then
+                return false
+            end
+        end
+    end
+    local target = get_target()
+    if not target then return false end
+    local local_root = lp_hrp.Position
+    if max_angle.Value < 180 then
+        local cam_look = camera.CFrame.LookVector * Vector3.new(1, 0, 1)
+        local to_target = (target.root_position - local_root) * Vector3.new(1, 0, 1)
+        if cam_look.Magnitude > 0.001 and to_target.Magnitude > 0.001 then
+            if not Helpers.angle_gate(cam_look.Unit, to_target.Unit, max_angle.Value) then
+                return false
+            end
+        end
+    end
+    local aim_pos = get_aim_position(target)
+    if not aim_pos then return false end
+    if (aim_pos - local_root).Magnitude <= 1 then return false end
+    local shake_amt = shake.Value * 0.02
+    local jitter = Vector3.new(0, 0, 0)
+    if shake_amt > 0 then
+        jitter = Vector3.new(
+            Helpers.jitter(shake_amt),
+            Helpers.jitter(shake_amt),
+            0
+        )
+    end
+    local goal_pos = aim_pos + jitter
+    if (goal_pos - camera.CFrame.p).Magnitude < 0.1 then return false end
 
-							local dist = (targetRoot.Position - myRoot.Position).Magnitude
-							local maxRange = AimAssist.Options.Range and AimAssist.Options.Range.Value or 16
-							if dist > maxRange then continue end
+    camera.CFrame = CFrame.lookAt(camera.CFrame.p, goal_pos)
+    lp_hrp.CFrame = lp_hrp.CFrame:Lerp(CFrame.lookAt(lp_hrp.Position, goal_pos), 0.75)
+    return true
+end
 
-							-- 각도(FOV) 체크
-							local toTarget = (targetRoot.Position - camPos).Unit
-							local dot = math.clamp(camLook:Dot(toTarget), -1, 1)
-							local angleDeg = math.deg(math.acos(dot))
-							local maxFOV = AimAssist.Options.FOV and AimAssist.Options.FOV.Value or 70
+local function on_render(delta: number)
+    local camera = workspace.CurrentCamera
+    if not camera then return end
+    local lp = players_service.LocalPlayer
+    if not lp then return end
+    local lp_char = lp.Character
+    if not lp_char then return end
+    local lp_hum = lp_char:FindFirstChildOfClass("Humanoid")
+    if not lp_hum or lp_hum.Health <= 0 then return end
+    local lp_hrp = lp_char:FindFirstChild("HumanoidRootPart")
+    if not lp_hrp or not lp_hrp:IsA("BasePart") then return end
 
-							if angleDeg > (maxFOV / 2) then continue end
+    local aimed = evaluate(delta, camera, lp_hrp)
 
-							-- 벽 체크
-							if AimAssist.Options.WallCheck and AimAssist.Options.WallCheck.Enabled then
-								local rayParams = RaycastParams.new()
-								rayParams.FilterType = Enum.RaycastFilterType.Exclude
-								rayParams.FilterDescendantsInstances = {myChar, Camera}
-								rayParams.IgnoreWater = true
-								local rayResult = Workspace:Raycast(camPos, targetRoot.Position - camPos, rayParams)
-								if rayResult and not rayResult.Instance:IsDescendantOf(targetChar) then
-									continue
-								end
-							end
+    if aimed then
+        if lp_hum.AutoRotate then lp_hum.AutoRotate = false end
+    else
+        if not lp_hum.AutoRotate then lp_hum.AutoRotate = true end
+    end
+end
 
-							-- 우선순위 판별 (Crosshair 각도 기준 또는 거리 기준)
-							local priority = AimAssist.Options.Priority and AimAssist.Options.Priority.Value or "Crosshair"
-							local metric = (priority == "Distance") and dist or angleDeg
+local render_conn: RBXScriptConnection? = nil
 
-							if metric < lowestMetric then
-								lowestMetric = metric
-								bestTargetPart = targetChar:FindFirstChild("Head") or targetRoot
-							end
-						end
-
-						-- 조준 보간 (Smoothing Lerp)
-						if bestTargetPart then
-							local targetPos = bestTargetPart.Position
-							local targetCF = CFrame.new(camPos, targetPos)
-							local smooth = AimAssist.Options.Smoothness and AimAssist.Options.Smoothness.Value or 12
-							local smoothFactor = math.clamp((1 / math.max(smooth, 1)) * (dt * 60), 0.02, 1)
-
-							Camera.CFrame = camCF:Lerp(targetCF, smoothFactor)
-						end
-					end)
-				else
-					pcall(function()
-						RunService:UnbindFromRenderStep("HarumaAimLock")
-					end)
-				end
-			end
-		})
-
-		-- 5. 하위 컴포넌트 옵션 생성
-		AimAssist:CreateSlider({
-			Name = "Smoothness",
-			Min = 1,
-			Max = 25,
-			Decimal = 1,
-			Default = 10,
-			Tooltip = "Higher value = smoother and natural aiming"
-		})
-
-		AimAssist:CreateSlider({
-			Name = "FOV",
-			Min = 30,
-			Max = 160,
-			Decimal = 1,
-			Default = 65,
-			Tooltip = "Maximum target angle from crosshair"
-		})
-
-		AimAssist:CreateSlider({
-			Name = "Range",
-			Min = 8,
-			Max = 22,
-			Decimal = 1,
-			Default = 16,
-			Tooltip = "Target acquisition range (studs)"
-		})
-
-		AimAssist:CreateDropdown({
-			Name = "Priority",
-			List = {"Crosshair", "Distance"},
-			Default = "Crosshair",
-			Tooltip = "Target selection priority"
-		})
-
-		AimAssist:CreateToggle({
-			Name = "TeamCheck",
-			Default = true,
-			Tooltip = "Ignore teammates"
-		})
-
-		AimAssist:CreateToggle({
-			Name = "WallCheck",
-			Default = false,
-			Tooltip = "Ignore targets hidden behind walls"
-		})
-	end
-
-	task.spawn(initAimAssist, ...)
-	return initAimAssist
+return function(enabled: boolean)
+    pcall(function()
+        run_service:UnbindFromRenderStep(RENDER_STEP)
+    end)
+    if render_conn then
+        render_conn:Disconnect()
+        render_conn = nil
+    end
+    last_target = nil
+    last_search_at = 0
+    local lp = players_service.LocalPlayer
+    local lp_char = lp and lp.Character
+    local lp_hum = lp_char and lp_char:FindFirstChildOfClass("Humanoid")
+    if lp_hum and not lp_hum.AutoRotate then
+        lp_hum.AutoRotate = true
+    end
+    if enabled then
+        local ok_bind = pcall(function()
+            run_service:BindToRenderStep(RENDER_STEP, Enum.RenderPriority.Last.Value + 1, on_render)
+        end)
+        if not ok_bind then
+            render_conn = run_service.RenderStepped:Connect(on_render)
+        end
+    end
+end
+end
+end)()
+return module_aimassist
 end
