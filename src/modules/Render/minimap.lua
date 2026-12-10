@@ -26,31 +26,9 @@ local UserInputService = game:GetService("UserInputService")
 local CollectionService= game:GetService("CollectionService")
 local Profiler         = profiler
 
-local show_players   = handle:CreateToggle({ Name = "Show players",   Default = true, Tooltip = "Team-colored dots + smooth V heading" })
-local show_resources = handle:CreateToggle({ Name = "Show resources", Default = true, Tooltip = "Generators + stacked drops (xN)" })
-local show_beds      = handle:CreateToggle({ Name = "Show beds",      Default = true, Tooltip = "Bed icons per team" })
-local show_terrain   = handle:CreateToggle({ Name = "Show terrain",   Default = true, Tooltip = "Top-down structures (applied when toggled)" })
-local show_counts    = handle:CreateToggle({ Name = "Show gen counts",Default = true, Tooltip = "Stored resource amount under generator icons" })
-
-local conns        = {}
-local gui, root, canvas
-local terrainLayer, bedLayer, genLayer, dropLayer, hudLayer
-local pmark        = {}
-local bedMarks     = {}
-local dropFrames   = {}
-local genCountLabels = {}
-local terrainFrames= {}
-local dropSig      = ""
-local gens         = {}
-local align        = nil
-local teamColorsG  = {}
-local bedColorByTeam = {}
-local gridN        = 64
-local cellY        = {}
-local terrainDirty = true
-local cancelled    = false
-local myTeamName   = ""
-
+-- ═══════════════════════════════════════════════════
+-- 색
+-- ═══════════════════════════════════════════════════
 local MAIN       = Color3.fromRGB(26, 25, 26)
 local MAIN_LIGHT = Color3.fromRGB(38, 37, 38)
 local MAIN_DARK  = Color3.fromRGB(18, 17, 18)
@@ -65,6 +43,99 @@ local TERR_A     = Color3.fromRGB(30, 32, 38)
 local TERR_B     = Color3.fromRGB(45, 48, 56)
 local TERR_C     = Color3.fromRGB(60, 64, 74)
 local MIN_SIZE   = 140
+local MAX_RETRIES= 3
+
+-- ═══════════════════════════════════════════════════
+-- 상태
+-- ═══════════════════════════════════════════════════
+local conns          = {}
+local gui, root, canvas
+local terrainLayer, bedLayer, genLayer, dropLayer, hudLayer
+local pmark          = {}
+local bedMarks       = {}
+local dropFrames     = {}
+local terrainFrames  = {}
+local dropSig        = ""
+local gens           = {}
+local align          = nil
+local teamColorsG    = {}
+local bedColorByTeam = {}
+local gridN          = 64
+local cellY          = {}
+local terrainDirty   = true
+local terrainBusy    = false
+local buildGen       = 0
+local retries        = 0
+local refreshQueued  = false
+local currentDropFolder = nil
+local currentBlocksFolder = nil
+
+-- ═══════════════════════════════════════════════════
+-- 전방 선언
+-- ═══════════════════════════════════════════════════
+local updateDrops, updateBeds, refreshTerrain, drawGenIcons, updateGenLabels
+local refreshGenCounts, getGenCountdown, countStoredFor, queueRefresh
+
+local headerBtnList = {}
+local function syncHeaderButtons()
+    for i = 1, #headerBtnList do
+        local e = headerBtnList[i]
+        if e.btn and e.btn.Parent then
+            e.btn.TextColor3 = e.ref.Enabled and GUI_ACCENT or TEXT_DIM
+        end
+    end
+end
+
+-- ═══════════════════════════════════════════════════
+-- 옵션
+-- ═══════════════════════════════════════════════════
+local show_players = handle:CreateToggle({
+    Name = "Show players",
+    Default = true,
+    Tooltip = "Team-colored dots + smooth V heading",
+})
+
+local show_resources = handle:CreateToggle({
+    Name = "Show resources",
+    Default = true,
+    Tooltip = "Generators + stacked drops (xN)",
+    Function = function()
+        syncHeaderButtons()
+        if root and updateDrops then updateDrops(true) end
+    end,
+})
+
+local show_beds = handle:CreateToggle({
+    Name = "Show beds",
+    Default = true,
+    Tooltip = "Bed icons per team",
+    Function = function()
+        syncHeaderButtons()
+        if root and updateBeds then updateBeds() end
+    end,
+})
+
+local show_terrain = handle:CreateToggle({
+    Name = "Show terrain",
+    Default = true,
+    Tooltip = "Top-down structures (applied when toggled)",
+    Function = function()
+        syncHeaderButtons()
+        if root and refreshTerrain then refreshTerrain(true) end
+    end,
+})
+
+local show_counts = handle:CreateToggle({
+    Name = "Show gen counts",
+    Default = true,
+    Tooltip = "Stored diamonds/emeralds as xN under generators (iron excluded)",
+    Function = function()
+        syncHeaderButtons()
+        if not root then return end
+        if show_counts.Enabled and refreshGenCounts then refreshGenCounts() end
+        if drawGenIcons then drawGenIcons() end
+    end,
+})
 
 -- ═══════════════════════════════════════════════════
 -- align 캐시
@@ -166,20 +237,20 @@ local function ensureMark(pl)
 end
 
 -- ═══════════════════════════════════════════════════
--- 지형 (yielding)
+-- 지형
 -- ═══════════════════════════════════════════════════
 local function terrainColor(y)
     if y < 40 then return TERR_A elseif y < 52 then return TERR_B end
     return TERR_C
 end
 
-local function collectStructuresAsync(cb)
+local function collectStructuresAsync(job, cb)
     task.spawn(function()
         local list = {}
         local desc = workspace:GetDescendants()
         for i = 1, #desc do
+            if job ~= buildGen then return end
             local d = desc[i]
-            if cancelled then return end
             if d:IsA("BasePart") and d.Transparency < 0.9 then
                 local s, p = d.Size, d.Position
                 if s.X >= 2 and s.Z >= 2 and s.X <= 60 and s.Z <= 60 and p.Y > -50 and p.Y < 200 then
@@ -195,7 +266,8 @@ local function collectStructuresAsync(cb)
             end
             if i % 500 == 0 then task.wait() end
         end
-        if not cancelled then cb(list) end
+        if job ~= buildGen then return end
+        cb(list)
     end)
 end
 
@@ -267,43 +339,45 @@ local function drawTerrain()
     end
 end
 
-local function refreshTerrain(force)
-    if not align then return end
+function refreshTerrain(force)
+    if not align or terrainBusy then return end
     if not force and not terrainDirty and #terrainFrames > 0 then
-        drawTerrain(); return
+        drawTerrain()
+        return
     end
-    collectStructuresAsync(function(list)
-        if cancelled or not align then return end
-        task.spawn(function()
-            rasterize(list)
-            drawTerrain()
-        end)
+    local job = buildGen
+    terrainBusy = true
+    collectStructuresAsync(job, function(list)
+        if not show_terrain.Enabled then
+            terrainBusy = false
+            return
+        end
+        rasterize(list)
+        terrainBusy = false
+        drawTerrain()
     end)
 end
 
 -- ═══════════════════════════════════════════════════
--- 제너레이터 — Id attribute 파싱 (확정적)
+-- 제너레이터
 -- ═══════════════════════════════════════════════════
 local function getGenResource(gen)
     local id = gen:GetAttribute("Id")
     if type(id) ~= "string" or #id == 0 then return nil, nil end
 
-    -- "red_generator" → iron, team = "red"
-    local owner = id:match("^(.-)_generator$")
-    if owner then
-        return "iron", owner
-    end
-
-    -- "diamond_gen_1" → diamond, "emerald_gen_2" → emerald
     local d = id:match("^(diamond)_")
     if d then return "diamond", nil end
     local e = id:match("^(emerald)_")
     if e then return "emerald", nil end
 
+    local owner = id:match("^(.-)_generator$")
+    if owner then
+        return "iron", owner
+    end
     return nil, nil
 end
 
-local function scanGenerators()
+local function buildGeneratorList(extra)
     local list, seen = {}, {}
     local function process(gen)
         if seen[gen] then return end
@@ -312,57 +386,97 @@ local function scanGenerators()
 
         local kind, owner = getGenResource(gen)
         list[#list + 1] = {
-            part = gen,
-            pos = gen.Position,
-            kind = kind or "?",
-            owner = owner,
-            level = gen:GetAttribute("GeneratorLevel") or 0,
-            confidence = kind and "id" or nil,
-            countdown = nil,
-            stored = 0,
+            part        = gen,
+            pos         = gen.Position,
+            kind        = kind or "?",
+            owner       = owner,
+            level       = gen:GetAttribute("GeneratorLevel") or 0,
+            confidence  = kind and "id" or nil,
+            countdown   = nil,
+            stored      = 0,
+            labelStored = nil,
+            labelCd     = nil,
         }
     end
 
     for _, v in ipairs(CollectionService:GetTagged("Generator")) do process(v) end
-    for _, d in ipairs(workspace:GetDescendants()) do
-        if d.Name == "GeneratorAdornee" then process(d) end
+    if extra then
+        for _, v in ipairs(extra) do process(v) end
     end
     return list
 end
 
--- 저장량 계산 (GeneratorESP 방식 그대로 — ItemDrop 태그)
-local function countStoredFor(gen)
+function countStoredFor(gen)
     local total = 0
     for _, v in ipairs(CollectionService:GetTagged("ItemDrop")) do
-        if v:IsA("BasePart") then
+        if v:IsA("BasePart") and v.Parent then
             local off = v.Position - gen.pos
-            if Vector2.new(off.X, off.Z).Magnitude <= 6
-            and off.Y >= -12 and off.Y <= 4 then
-                total += v:GetAttribute("Amount") or 1
+            if Vector2.new(off.X, off.Z).Magnitude <= 6 and off.Y >= -12 and off.Y <= 4 then
+                local amt = v:GetAttribute("Amount")
+                total = total + ((type(amt) == "number" and amt) or 1)
             end
         end
     end
     return total
 end
 
--- 카운트다운 (RoactTree)
+function refreshGenCounts()
+    local tagList = CollectionService:GetTagged("ItemDrop")
+    local positions = {}
+    for i = 1, #tagList do
+        local v = tagList[i]
+        if v:IsA("BasePart") and v.Parent then
+            local amt = v:GetAttribute("Amount")
+            positions[i] = { pos = v.Position, amt = (type(amt) == "number" and amt) or 1 }
+        end
+    end
+    for i = 1, #gens do
+        local g = gens[i]
+        if g.kind == "iron" then
+            g.stored = 0
+        else
+            local total = 0
+            for j = 1, #positions do
+                local p = positions[j]
+                if p then
+                    local off = p.pos - g.pos
+                    if Vector2.new(off.X, off.Z).Magnitude <= 6 and off.Y >= -12 and off.Y <= 4 then
+                        total = total + p.amt
+                    end
+                end
+            end
+            g.stored = total
+        end
+    end
+end
+
 local genTimers = setmetatable({}, { __mode = "k" })
-local function getGenCountdown(gen)
-    local label = genTimers[gen.part]
+local MISS_TTL = 5
+
+function getGenCountdown(gen)
+    local entry = genTimers[gen.part]
+    if entry == false then return nil end
+    if type(entry) == "table" and entry.miss and (tick() - entry.miss) < MISS_TTL then
+        return nil
+    end
+    local label = type(entry) == "table" and entry.label or entry
     if not label or not label.Parent then
         local app = gen.part:FindFirstChild("RoactTree")
         app = app and app:FindFirstChild("TeamOreGeneratorApp")
         label = app and (app:FindFirstChild("Countdown", true) or app:FindFirstChild("Timer", true))
+        if not label then
+            genTimers[gen.part] = { miss = tick() }
+            return nil
+        end
         genTimers[gen.part] = label
     end
     local text = label and label.Text
     if type(text) ~= "string" then return nil end
-    local sec = tonumber(text:match("%[([%d%.]+)%]") or text:match("([%d%.]+)"))
+    local sec = tonumber(text:match("%[([%d%.]+)%]") or text:match("^(%d+)"))
     return sec and math.ceil(sec)
 end
 
--- 드롭 추론은 Id 파싱 실패한 것들만 처리
-local function inferGenKindsFallback(gs, drops, teamCount)
+local function inferGenKindsFallback(gs, teamCount)
     local expectE = 2
     local expectD = math.max(4, teamCount)
     local total = #gs
@@ -370,7 +484,6 @@ local function inferGenKindsFallback(gs, drops, teamCount)
         expectE = math.max(1, math.floor(expectE * total / (expectE + expectD)))
         expectD = math.max(0, total - expectE)
     end
-
     local alreadyE, alreadyD = 0, 0
     local unknown = {}
     for _, g in ipairs(gs) do
@@ -386,7 +499,6 @@ local function inferGenKindsFallback(gs, drops, teamCount)
         ranked[i] = { g = g, d = dx * dx + dz * dz }
     end
     table.sort(ranked, function(a, b) return a.d < b.d end)
-
     local idx = 1
     for _ = 1, needE do
         if ranked[idx] then ranked[idx].g.kind = "emerald"; ranked[idx].g.confidence = "fallback"; idx = idx + 1 end
@@ -403,7 +515,7 @@ end
 -- ═══════════════════════════════════════════════════
 -- 아이콘
 -- ═══════════════════════════════════════════════════
-local function genIcon(kind, color, sx, sy)
+local function genIcon(color, sx, sy)
     local outer = Instance.new("Frame")
     outer.AnchorPoint = Vector2.new(0.5, 0.5)
     outer.Size = UDim2.fromOffset(13, 13)
@@ -425,6 +537,24 @@ local function genIcon(kind, color, sx, sy)
     line.Parent = inner
     inner.Parent = outer
     outer.Parent = genLayer
+end
+
+local function genLabel(sx, sy, color, anchorY, yOff)
+    local t = Instance.new("TextLabel")
+    t.AnchorPoint = Vector2.new(0.5, anchorY)
+    t.Position = UDim2.new(sx, 0, sy, yOff)
+    t.Size = UDim2.fromOffset(30, 10)
+    t.BackgroundTransparency = 1
+    t.Font = Enum.Font.SourceSansBold
+    t.TextSize = 10
+    t.TextColor3 = color
+    t.TextStrokeColor3 = Color3.new(0, 0, 0)
+    t.TextStrokeTransparency = 0.3
+    t.Text = ""
+    t.Visible = false
+    t.ZIndex = 5
+    t.Parent = genLayer
+    return t
 end
 
 local function bedIcon(color, sx, sy, deg)
@@ -457,51 +587,69 @@ local function clearGenLayer()
     for _, ch in ipairs(genLayer:GetChildren()) do
         pcall(function() ch:Destroy() end)
     end
-    genCountLabels = {}
 end
 
-local function drawGenIcons()
+function drawGenIcons()
     if not genLayer or not align then return end
     clearGenLayer()
-    for _, g in ipairs(gens) do
+    local showC = show_counts.Enabled
+    for i = 1, #gens do
+        local g = gens[i]
         local sx, sy = toMap(g.pos.X, g.pos.Z)
         local color
         if g.kind == "diamond" then
             color = COL_DIA
-            genIcon("diamond", COL_DIA, sx, sy)
+            genIcon(COL_DIA, sx, sy)
         elseif g.kind == "emerald" then
             color = COL_EME
-            genIcon("emerald", COL_EME, sx, sy)
+            genIcon(COL_EME, sx, sy)
         elseif g.kind == "iron" then
-            -- iron은 팀 색으로 (없으면 회색)
             color = (g.owner and teamColorsG_byName and teamColorsG_byName[g.owner]) or COL_IRON
-            genIcon("iron", color, sx, sy)
+            genIcon(color, sx, sy)
         else
-            place(marker(Color3.fromRGB(150, 150, 150), 8, nil, "diamond", nil, genLayer), sx, sy)
             color = Color3.fromRGB(150, 150, 150)
+            place(marker(color, 8, nil, "diamond", nil, genLayer), sx, sy)
         end
 
-        -- 저장량 라벨
-        if show_counts.Enabled and g.stored and g.stored >= 1 then
-            local t = Instance.new("TextLabel")
-            t.AnchorPoint = Vector2.new(0.5, 0)
-            t.Position = UDim2.fromScale(sx, sy)
-            t.Size = UDim2.fromOffset(26, 10)
-            t.BackgroundTransparency = 1
-            t.Font = Enum.Font.SourceSansBold
-            t.TextSize = 10
-            t.TextColor3 = color
-            t.TextStrokeColor3 = Color3.new(0, 0, 0)
-            t.TextStrokeTransparency = 0.3
-            t.Text = tostring(g.stored)
-            t.ZIndex = 5
-            t.Parent = genLayer
-            genCountLabels[#genCountLabels + 1] = t
+        if showC then
+            if g.kind == "iron" then
+                g.labelStored = nil
+            else
+                g.labelStored = genLabel(sx, sy, color, 0, 7)
+            end
+            g.labelCd = genLabel(sx, sy, TEXT_DIM, 1, -7)
+        else
+            g.labelStored, g.labelCd = nil, nil
+        end
+    end
+    updateGenLabels()
+end
+
+function updateGenLabels()
+    for i = 1, #gens do
+        local g = gens[i]
+        local ls = g.labelStored
+        if ls and ls.Parent then
+            if g.kind ~= "iron" and g.stored and g.stored >= 1 then
+                ls.Text = "x" .. tostring(g.stored)
+                ls.Visible = true
+            else
+                ls.Visible = false
+            end
+        end
+        local lc = g.labelCd
+        if lc and lc.Parent then
+            if g.countdown and g.countdown > 0 then
+                lc.Text = tostring(g.countdown) .. "s"
+                lc.Visible = true
+            else
+                lc.Visible = false
+            end
         end
     end
 end
 
--- 팀 이름 → 색 매핑 (iron team-coloring용)
+-- 팀 이름 → 색 매핑 (원본 위치 유지 — 철 회색 의도)
 local teamColorsG_byName = {}
 local function rebuildTeamColorMap()
     teamColorsG_byName = {}
@@ -509,117 +657,185 @@ local function rebuildTeamColorMap()
         teamColorsG_byName[t.Name:lower()] = c
     end
 end
+-- ═══════════════════════════════════════════════════
+-- refreshTerrain 재정의 (show_terrain 즉시 반응)
+-- ═══════════════════════════════════════════════════
+function refreshTerrain(force)
+    if not align then return end
+    if not show_terrain.Enabled then
+        for i = 1, #terrainFrames do
+            pcall(function() terrainFrames[i]:Destroy() end)
+        end
+        terrainFrames = {}
+        terrainBusy = false
+        return
+    end
+    if terrainBusy then return end
+    if not force and not terrainDirty and #terrainFrames > 0 then
+        drawTerrain()
+        return
+    end
+    local job = buildGen
+    terrainBusy = true
+    collectStructuresAsync(job, function(list)
+        if job ~= buildGen then terrainBusy = false return end
+        if not show_terrain.Enabled then terrainBusy = false return end
+        rasterize(list)
+        terrainBusy = false
+        drawTerrain()
+    end)
+end
+
+-- ═══════════════════════════════════════════════════
+-- updateGenLabels 재정의 (정수 표시)
+-- ═══════════════════════════════════════════════════
+function updateGenLabels()
+    for i = 1, #gens do
+        local g = gens[i]
+        local ls = g.labelStored
+        if ls and ls.Parent then
+            if g.kind ~= "iron" and g.stored and g.stored >= 1 then
+                ls.Text = "x" .. tostring(math.floor(g.stored))
+                ls.Visible = true
+            else
+                ls.Visible = false
+            end
+        end
+        local lc = g.labelCd
+        if lc and lc.Parent then
+            if g.countdown and g.countdown > 0 then
+                lc.Text = tostring(g.countdown) .. "s"
+                lc.Visible = true
+            else
+                lc.Visible = false
+            end
+        end
+    end
+end
 
 -- ═══════════════════════════════════════════════════
 -- 드롭 / 베드
 -- ═══════════════════════════════════════════════════
-local function updateDrops(force)
-    if not dropLayer then return end
-    for _, f in ipairs(dropFrames) do pcall(function() f:Destroy() end) end
-    dropFrames = {}
-    if not show_resources.Enabled then dropSig = "" return end
-    local folder = workspace:FindFirstChild("ItemDrops")
-    if not folder then return end
+local dropQueued    = false
+local terrainQueued = false
+local bedRescanQueued = false
 
-    local groups, order, sig = {}, {}, {}
+function updateDrops(force)
+    if not dropLayer or not gui or not gui.Parent then return end
+    if not show_resources.Enabled then
+        for k, e in pairs(dropFrames) do
+            if e.dot then pcall(function() e.dot:Destroy() end) end
+            if e.lbl then pcall(function() e.lbl:Destroy() end) end
+            dropFrames[k] = nil
+        end
+        dropSig = ""
+        return
+    end
+    local folder = workspace:FindFirstChild("ItemDrops")
+    if not folder then
+        for k, e in pairs(dropFrames) do
+            if e.dot then pcall(function() e.dot:Destroy() end) end
+            if e.lbl then pcall(function() e.lbl:Destroy() end) end
+            dropFrames[k] = nil
+        end
+        return
+    end
+
+    local groups, order = {}, {}
     for _, d in ipairs(folder:GetChildren()) do
         if d:IsA("BasePart") and d.Position.Y < 50000
         and (d.Name == "diamond" or d.Name == "emerald") then
             local key, gx, gz = dropKey(d.Position.X, d.Position.Z, d.Name)
             if not groups[key] then
-                groups[key] = { name = d.Name, x = gx, z = gz, n = 0 }
+                groups[key] = { name = d.Name, x = gx, z = gz, n = 0, key = key }
                 order[#order + 1] = groups[key]
             end
-            groups[key].n += 1
+            groups[key].n = groups[key].n + 1
         end
     end
-    for _, gr in ipairs(order) do
-        sig[#sig + 1] = gr.name .. gr.n .. "@" .. math.floor(gr.x) .. "," .. math.floor(gr.z)
-    end
-    table.sort(sig)
-    local ns = table.concat(sig, ";")
-    if not force and ns == dropSig then return end
-    dropSig = ns
 
-    for _, gr in ipairs(order) do
+    local seen = {}
+    for i = 1, #order do
+        local gr = order[i]
+        seen[gr.key] = true
         local sx, sy = toMap(gr.x, gr.z)
-        dropFrames[#dropFrames + 1] = place(
-            marker(gr.name == "diamond" and COL_DIA or COL_EME, 5, 5, "diamond", nil, dropLayer), sx, sy)
+        local color = gr.name == "diamond" and COL_DIA or COL_EME
+        local e = dropFrames[gr.key]
+        if not e then
+            local dot = marker(color, 5, 5, "diamond", nil, dropLayer)
+            e = { dot = dot, n = 0, lbl = nil }
+            dropFrames[gr.key] = e
+        end
+        e.dot.Position = UDim2.fromScale(sx, sy)
         if gr.n >= 2 then
-            local t = Instance.new("TextLabel")
-            t.AnchorPoint = Vector2.new(0.5, 0.5)
-            t.Position = UDim2.fromScale(sx, sy)
-            t.Size = UDim2.fromOffset(26, 12)
-            t.BackgroundTransparency = 1
-            t.Font = Enum.Font.SourceSansBold
-            t.TextSize = 11
-            t.TextColor3 = Color3.new(1, 1, 1)
-            t.TextStrokeTransparency = 0.4
-            t.Text = "x" .. gr.n
-            t.ZIndex = 4
-            t.Parent = dropLayer
-            dropFrames[#dropFrames + 1] = t
-        end
-    end
-end
-
-local function updateBeds()
-    for _, bm in ipairs(bedMarks) do
-        local alive = bm.part:IsDescendantOf(workspace)
-        bm.body.Visible = alive and show_beds.Enabled
-    end
-end
-
--- ═══════════════════════════════════════════════════
--- teardown
--- ═══════════════════════════════════════════════════
-local function teardown()
-    cancelled = true
-    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
-    table.clear(conns)
-    if gui then pcall(function() gui:Destroy() end) end
-    gui, root, canvas = nil, nil, nil
-    terrainLayer, bedLayer, genLayer, dropLayer, hudLayer = nil, nil, nil, nil, nil
-    table.clear(pmark); table.clear(bedMarks)
-    table.clear(dropFrames); table.clear(terrainFrames); table.clear(cellY)
-    pmark, bedMarks, dropFrames, terrainFrames = {}, {}, {}, {}
-    genCountLabels = {}
-    dropSig = ""
-    terrainDirty = true
-end
-
--- ═══════════════════════════════════════════════════
--- 월드 스캔 (bed + generator, yield)
--- ═══════════════════════════════════════════════════
-local function scanWorldAsync(cb)
-    task.spawn(function()
-        local beds = {}
-        local desc = workspace:GetDescendants()
-        for i = 1, #desc do
-            local d = desc[i]
-            if cancelled then return end
-            if d:IsA("BasePart") and d.Name == "Bed" and d.Parent and d.Parent.Name == "bed" then
-                beds[#beds + 1] = { part = d, pos = d.Position, color = d.Color, look = d.CFrame.LookVector }
+            if not e.lbl then
+                local t = Instance.new("TextLabel")
+                t.AnchorPoint = Vector2.new(0.5, 0.5)
+                t.Size = UDim2.fromOffset(26, 12)
+                t.BackgroundTransparency = 1
+                t.Font = Enum.Font.SourceSansBold
+                t.TextSize = 11
+                t.TextColor3 = Color3.new(1, 1, 1)
+                t.TextStrokeTransparency = 0.4
+                t.ZIndex = 4
+                t.Parent = dropLayer
+                e.lbl = t
             end
-            if i % 500 == 0 then task.wait() end
+            e.lbl.Position = UDim2.fromScale(sx, sy)
+            local txt = "x" .. gr.n
+            if e.lbl.Text ~= txt then e.lbl.Text = txt end
+            e.lbl.Visible = true
+        elseif e.lbl then
+            e.lbl.Visible = false
         end
-        local gs = scanGenerators()
-        if not cancelled then cb(beds, gs) end
+    end
+    for k, e in pairs(dropFrames) do
+        if not seen[k] then
+            if e.dot then pcall(function() e.dot:Destroy() end) end
+            if e.lbl then pcall(function() e.lbl:Destroy() end) end
+            dropFrames[k] = nil
+        end
+    end
+end
+
+local function queueDropUpdate()
+    if dropQueued then return end
+    dropQueued = true
+    task.delay(0.15, function()
+        dropQueued = false
+        if not gui or not gui.Parent then return end
+        updateDrops()
     end)
 end
 
--- ═══════════════════════════════════════════════════
--- 팀 매칭
--- ═══════════════════════════════════════════════════
+local function queueTerrainRefresh()
+    if terrainQueued then return end
+    terrainQueued = true
+    task.delay(0.6, function()
+        terrainQueued = false
+        if not gui or not gui.Parent or not terrainLayer or not root then return end
+        terrainDirty = true
+        if show_terrain.Enabled then refreshTerrain(true) end
+    end)
+end
+
+local function scanBedsNow()
+    local beds = {}
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("BasePart") and d.Name == "Bed" and d.Parent and d.Parent.Name == "bed" then
+            beds[#beds + 1] = { part = d, pos = d.Position, color = d.Color, look = d.CFrame.LookVector }
+        end
+    end
+    return beds
+end
+
 local function teamFromAncestors(part, teamColors)
     local anc = part
     while anc and anc ~= workspace do
         local n = (anc.Name or ""):lower()
         for t in pairs(teamColors) do
             local tn = t.Name:lower()
-            if n == tn or n == tn .. "bed" or n == tn .. "team" then
-                return t
-            end
+            if n == tn or n == tn .. "bed" or n == tn .. "team" then return t end
         end
         anc = anc.Parent
     end
@@ -640,6 +856,74 @@ local function assignBedTeams(beds, teamColors)
     end
 end
 
+local function queueBedRescan()
+    if bedRescanQueued then return end
+    bedRescanQueued = true
+    task.delay(0.5, function()
+        bedRescanQueued = false
+        if not gui or not gui.Parent or not bedLayer or not align then return end
+        local beds = scanBedsNow()
+        if #beds == 0 then return end
+        assignBedTeams(beds, teamColorsG)
+        bedColorByTeam = {}
+        for _, b in ipairs(beds) do
+            if b.team then bedColorByTeam[b.team] = b.color end
+        end
+        for i = 1, #bedMarks do
+            pcall(function() bedMarks[i].body:Destroy() end)
+        end
+        bedMarks = {}
+        for _, b in ipairs(beds) do
+            local sx, sy = toMap(b.pos.X, b.pos.Z)
+            local rx, rz = rotDir(b.look.X, b.look.Z)
+            local deg = math.deg(math.atan2(rx, -rz))
+            bedMarks[#bedMarks + 1] = { part = b.part, body = bedIcon(b.color, sx, sy, deg) }
+        end
+    end)
+end
+
+function updateBeds()
+    local dead = false
+    for i = #bedMarks, 1, -1 do
+        local bm = bedMarks[i]
+        local alive = bm.part and bm.part:IsDescendantOf(workspace)
+        if bm.body then bm.body.Visible = alive and show_beds.Enabled end
+        if not alive then
+            dead = true
+            if bm.body then pcall(function() bm.body:Destroy() end) end
+            table.remove(bedMarks, i)
+        end
+    end
+    if dead then queueBedRescan() end
+end
+
+-- ═══════════════════════════════════════════════════
+-- 월드 스캔 (한 번의 GetDescendants 로 침대 + 제너레이터)
+-- ═══════════════════════════════════════════════════
+local function scanWorldAsync(job, cb)
+    task.spawn(function()
+        local beds = {}
+        local genParts = {}
+        local desc = workspace:GetDescendants()
+        for i = 1, #desc do
+            if job ~= buildGen then return end
+            local d = desc[i]
+            if d:IsA("BasePart") then
+                if d.Name == "Bed" and d.Parent and d.Parent.Name == "bed" then
+                    beds[#beds + 1] = { part = d, pos = d.Position, color = d.Color, look = d.CFrame.LookVector }
+                elseif d.Name == "GeneratorAdornee" then
+                    genParts[#genParts + 1] = d
+                end
+            end
+            if i % 500 == 0 then task.wait() end
+        end
+        if job ~= buildGen then return end
+        local gs = buildGeneratorList(genParts)
+        if job ~= buildGen then return end
+        cb(beds, gs)
+    end)
+end
+
 -- ═══════════════════════════════════════════════════
 -- 렌더
 -- ═══════════════════════════════════════════════════
@@ -647,14 +931,15 @@ local function on_render()
     if not root or not root.Parent or not align then return end
     local absX = math.max(root.AbsoluteSize.X, 1)
     local absY = math.max(root.AbsoluteSize.Y, 1)
-    local offX = 14 / absX
-    local offY = 14 / absY
 
     for _, pl in ipairs(Players:GetPlayers()) do
         local m = pmark[pl]
         local hrp = nil
         if show_players.Enabled and pl.Team and pl.Team.Name ~= "Spectators" and pl.Character then
-            hrp = pl.Character:FindFirstChild("HumanoidRootPart")
+            local hum = pl.Character:FindFirstChildOfClass("Humanoid")
+            if hum and hum.Health > 0 then
+                hrp = pl.Character:FindFirstChild("HumanoidRootPart")
+            end
         end
         if hrp then
             m = ensureMark(pl)
@@ -670,17 +955,24 @@ local function on_render()
             else
                 local rfx, rfz = rotDir(vx, vz)
                 local mag = math.sqrt(rfx * rfx + rfz * rfz)
-                if mag > 1e-3 then fx, fz = rfx / mag, rfz / mag
-                else fx, fz = 0, -1 end
-                m.lastFx, m.lastFz = fx, fz
+                if mag > 1e-3 then
+                    fx, fz = rfx / mag, rfz / mag
+                    m.lastFx, m.lastFz = fx, fz
+                else
+                    fx, fz = 0, -1
+                end
             end
 
-            local target = math.deg(math.atan2(fx, -fz))
-            local d = ((target - m.rot + 540) % 360) - 180
-            m.rot = m.rot + d * 0.35
-            m.v.Position = UDim2.fromScale(sx + fx * offX, sy + fz * offY)
-            m.v.Rotation = m.rot
-            m.v.Visible = true
+            local px, py = fx * absX, fz * absY
+            local len = math.sqrt(px * px + py * py)
+            if len > 1e-3 then
+                local target = math.deg(math.atan2(px, -py))
+                local d = ((target - m.rot + 540) % 360) - 180
+                m.rot = m.rot + d * 0.35
+                m.v.Position = UDim2.fromScale(sx + 14 * fx / len, sy + 14 * fz / len)
+                m.v.Rotation = m.rot
+                m.v.Visible = true
+            end
         elseif m then
             m.ball.Visible = false
             m.v.Visible = false
@@ -691,6 +983,23 @@ end
 -- ═══════════════════════════════════════════════════
 -- GUI
 -- ═══════════════════════════════════════════════════
+local function viewportSize()
+    local cam = workspace.CurrentCamera
+    return cam and cam.ViewportSize or Vector2.new(1920, 1080)
+end
+
+local function clampRoot()
+    if not root or not root.Parent then return end
+    local ap = root.AbsolutePosition
+    local as = root.AbsoluteSize
+    local vp = viewportSize()
+    local nx = math.clamp(ap.X, 0, math.max(0, vp.X - as.X))
+    local ny = math.clamp(ap.Y, 0, math.max(0, vp.Y - as.Y))
+    if nx ~= ap.X or ny ~= ap.Y then
+        root.Position = UDim2.fromOffset(nx, ny)
+    end
+end
+
 local function buildGui()
     local pg = Players.LocalPlayer:FindFirstChildOfClass("PlayerGui")
     if not pg then return false end
@@ -699,6 +1008,7 @@ local function buildGui()
     gui.Name = "VapeMinimap"
     gui.ResetOnSpawn = false
     gui.DisplayOrder = 50
+    gui.IgnoreGuiInset = true
     gui.Parent = pg
 
     root = Instance.new("Frame")
@@ -718,6 +1028,7 @@ local function buildGui()
     header.Size = UDim2.new(1, 0, 0, 28)
     header.BackgroundColor3 = MAIN_DARK
     header.BorderSizePixel = 0
+    header.Active = true
     header.Parent = root
     local hc = Instance.new("UICorner"); hc.CornerRadius = UDim.new(0, 5); hc.Parent = header
     local hfix = Instance.new("Frame")
@@ -736,7 +1047,7 @@ local function buildGui()
     local abc = Instance.new("UICorner"); abc.CornerRadius = UDim.new(1, 0); abc.Parent = accentBar
 
     local titleLabel = Instance.new("TextLabel")
-    titleLabel.Size = UDim2.new(1, -130, 1, 0)
+    titleLabel.Size = UDim2.new(1, -158, 1, 0)
     titleLabel.Position = UDim2.fromOffset(18, 0)
     titleLabel.BackgroundTransparency = 1
     titleLabel.Text = "Minimap"
@@ -784,7 +1095,9 @@ local function buildGui()
     northDot.Parent = hudLayer
     local ndc = Instance.new("UICorner"); ndc.CornerRadius = UDim.new(1, 0); ndc.Parent = northDot
 
-    local function makeHeaderToggle(offsetRight, label, ref, onChanged)
+    headerBtnList = {}
+
+    local function makeHeaderToggle(offsetRight, label, ref)
         local btn = Instance.new("TextButton")
         btn.Size = UDim2.fromOffset(20, 20)
         btn.Position = UDim2.new(1, offsetRight, 0, 4)
@@ -800,7 +1113,8 @@ local function buildGui()
         btn.Parent = header
         local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 3); bc.Parent = btn
         btn.MouseEnter:Connect(function()
-            btn.BackgroundTransparency = 0.2; btn.TextColor3 = TEXT
+            btn.BackgroundTransparency = 0.2
+            if not ref.Enabled then btn.TextColor3 = TEXT end
         end)
         btn.MouseLeave:Connect(function()
             btn.BackgroundTransparency = 0.5
@@ -808,15 +1122,19 @@ local function buildGui()
         end)
         btn.MouseButton1Click:Connect(function()
             ref.Enabled = not ref.Enabled
-            btn.TextColor3 = ref.Enabled and GUI_ACCENT or TEXT_DIM
-            if onChanged then onChanged() end
+            if type(ref.Function) == "function" then
+                pcall(ref.Function)
+            end
+            syncHeaderButtons()
         end)
+        headerBtnList[#headerBtnList + 1] = { btn = btn, ref = ref }
         return btn
     end
-    makeHeaderToggle(-26, "T", show_terrain,   function() if show_terrain.Enabled then refreshTerrain() else drawTerrain() end end)
-    makeHeaderToggle(-50, "B", show_beds,      function() updateBeds() end)
-    makeHeaderToggle(-74, "R", show_resources, function() updateDrops(true) end)
-    makeHeaderToggle(-98, "P", show_players,   function() end)
+    makeHeaderToggle(-26,  "T", show_terrain)
+    makeHeaderToggle(-50,  "B", show_beds)
+    makeHeaderToggle(-74,  "R", show_resources)
+    makeHeaderToggle(-98,  "P", show_players)
+    makeHeaderToggle(-122, "C", show_counts)
 
     local edgeHandles = {}
     local function makeHandle(edge, size, pos)
@@ -857,19 +1175,35 @@ local function buildGui()
     local dragging = false
     local dragStart, dragPos
     local resizeEdge = nil
-    local rsStart, rsSize, rsAbs
+    local rsStart, rsAbs, rsSize
 
-    local function beginResize(edge)
+    local function beginResize(edge, inputPos)
         dragging = false
         resizeEdge = edge
-        rsStart = UserInputService:GetMouseLocation()
+        rsStart = inputPos
         rsAbs = root.AbsolutePosition
         rsSize = root.AbsoluteSize
+    end
+
+    local function isOverHeaderButton(pos)
+        for i = 1, #headerBtnList do
+            local b = headerBtnList[i].btn
+            if b and b.Parent then
+                local ap, as = b.AbsolutePosition, b.AbsoluteSize
+                if pos.X >= ap.X and pos.X <= ap.X + as.X
+                and pos.Y >= ap.Y and pos.Y <= ap.Y + as.Y then
+                    return true
+                end
+            end
+        end
+        return false
     end
 
     conns[#conns + 1] = header.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1
         or input.UserInputType == Enum.UserInputType.Touch then
+            if isOverHeaderButton(input.Position) then return end
+            resizeEdge = nil
             dragging, dragStart, dragPos = true, input.Position, root.Position
         end
     end)
@@ -877,14 +1211,14 @@ local function buildGui()
         conns[#conns + 1] = b.InputBegan:Connect(function(input)
             if input.UserInputType == Enum.UserInputType.MouseButton1
             or input.UserInputType == Enum.UserInputType.Touch then
-                beginResize(edge)
+                beginResize(edge, input.Position)
             end
         end)
     end
     conns[#conns + 1] = grip.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1
         or input.UserInputType == Enum.UserInputType.Touch then
-            beginResize("br")
+            beginResize("br", input.Position)
         end
     end)
     conns[#conns + 1] = UserInputService.InputChanged:Connect(function(input)
@@ -895,10 +1229,11 @@ local function buildGui()
             root.Position = UDim2.new(
                 dragPos.X.Scale, dragPos.X.Offset + de.X,
                 dragPos.Y.Scale, dragPos.Y.Offset + de.Y)
+            clampRoot()
         end
         if resizeEdge then
-            local cur = UserInputService:GetMouseLocation()
-            local dx, dy = cur.X - rsStart.X, cur.Y - rsStart.Y
+            local dx = input.Position.X - rsStart.X
+            local dy = input.Position.Y - rsStart.Y
             local w, h = rsSize.X, rsSize.Y
             local x, y = rsAbs.X, rsAbs.Y
             local e = resizeEdge
@@ -910,6 +1245,7 @@ local function buildGui()
             if h < MIN_SIZE then if e:find("t") then y = y - (MIN_SIZE - h) end h = MIN_SIZE end
             root.Position = UDim2.fromOffset(x, y)
             root.Size = UDim2.fromOffset(w, h)
+            clampRoot()
         end
     end)
     conns[#conns + 1] = UserInputService.InputEnded:Connect(function(input)
@@ -919,24 +1255,80 @@ local function buildGui()
             resizeEdge = nil
         end
     end)
+
+    syncHeaderButtons()
     return true
+end
+
+-- ═══════════════════════════════════════════════════
+-- 폴더 훅 (없을 때 나중에 생성돼도 감지)
+-- ═══════════════════════════════════════════════════
+local function hookDropFolder(folder)
+    if not folder or currentDropFolder == folder then return end
+    currentDropFolder = folder
+    conns[#conns + 1] = folder.ChildAdded:Connect(queueDropUpdate)
+    conns[#conns + 1] = folder.ChildRemoved:Connect(queueDropUpdate)
+    queueDropUpdate()
+end
+
+local function hookBlocksFolder(folder)
+    if not folder or currentBlocksFolder == folder then return end
+    currentBlocksFolder = folder
+    conns[#conns + 1] = folder.ChildAdded:Connect(queueTerrainRefresh)
+    conns[#conns + 1] = folder.ChildRemoved:Connect(queueTerrainRefresh)
+    queueTerrainRefresh()
+end
+
+-- ═══════════════════════════════════════════════════
+-- teardown
+-- ═══════════════════════════════════════════════════
+local function teardown()
+    buildGen = buildGen + 1
+    for i = 1, #conns do pcall(function() conns[i]:Disconnect() end) end
+    table.clear(conns)
+    if gui then pcall(function() gui:Destroy() end) end
+    gui, root, canvas = nil, nil, nil
+    terrainLayer, bedLayer, genLayer, dropLayer, hudLayer = nil, nil, nil, nil, nil
+    table.clear(pmark); table.clear(bedMarks)
+    table.clear(dropFrames); table.clear(terrainFrames); table.clear(cellY)
+    pmark, bedMarks, dropFrames, terrainFrames = {}, {}, {}, {}
+    dropSig = ""
+    terrainDirty = true
+    terrainBusy = false
+    dropQueued = false
+    terrainQueued = false
+    bedRescanQueued = false
+    headerBtnList = {}
+    currentDropFolder = nil
+    currentBlocksFolder = nil
 end
 
 -- ═══════════════════════════════════════════════════
 -- build
 -- ═══════════════════════════════════════════════════
-local function build()
+local function build(isRetry)
     teardown()
-    cancelled = false
+    if not isRetry then retries = 0 end
+    local job = buildGen
 
-    myTeamName = tostring(Players.LocalPlayer:GetAttribute("Team") or "")
+    scanWorldAsync(job, function(beds, gs)
+        if job ~= buildGen then return end
 
-    scanWorldAsync(function(beds, gs)
-        if cancelled then return end
         if #beds == 0 then
-            warn("[Minimap] no beds found - join a match first")
+            if retries < MAX_RETRIES then
+                retries = retries + 1
+                warn(("[Minimap] no beds found - retry %d/%d in 3s"):format(retries, MAX_RETRIES))
+                task.delay(3, function()
+                    if job ~= buildGen then return end
+                    build(true)
+                end)
+            else
+                warn("[Minimap] no beds found after retries - toggle again after match starts")
+            end
             return
         end
+        retries = 0
+
         gens = gs
 
         local teamColors = {}
@@ -950,14 +1342,14 @@ local function build()
 
         assignBedTeams(beds, teamColors)
 
+        local myTeam = Players.LocalPlayer.Team
         local myBed = nil
         bedColorByTeam = {}
         for _, b in ipairs(beds) do
             if b.team then bedColorByTeam[b.team] = b.color end
-            if b.team == Players.LocalPlayer.Team then myBed = b end
+            if myTeam and b.team == myTeam then myBed = b end
         end
 
-        -- 정렬
         local minx, maxx, minz, maxz = 1e9, -1e9, 1e9, -1e9
         for _, b in ipairs(beds) do
             minx, maxx = math.min(minx, b.pos.X), math.max(maxx, b.pos.X)
@@ -975,7 +1367,13 @@ local function build()
             saveAlign({ job = game.JobId, theta = theta, cx = cx, cz = cz })
         else
             local c = loadAlign()
-            if c then theta, cx, cz = c.theta, c.cx, c.cz end
+            if c then
+                theta, cx, cz = c.theta, c.cx, c.cz
+                warn("[Minimap] our bed destroyed - using cached alignment")
+            else
+                theta = 0
+                warn("[Minimap] cannot find our bed - north-up mode (re-toggle at match start)")
+            end
         end
         if not theta then theta = 0 end
         align = { theta = theta, ct = math.cos(theta), st = math.sin(theta), cx = cx, cz = cz, span = 1 }
@@ -988,17 +1386,16 @@ local function build()
         end
         for _, b in ipairs(beds) do acc(b.pos.X, b.pos.Z) end
         for _, g in ipairs(gens) do acc(g.pos.X, g.pos.Z) end
-        a.span += 20
+        a.span = a.span + 20
 
-        -- Id 파싱 실패한 것만 드롭 추론 폴백
-        inferGenKindsFallback(gens, {}, teamCount)
+        inferGenKindsFallback(gens, teamCount)
 
-        -- 저장량 / 카운트다운 초기화
-        for _, g in ipairs(gens) do
-            g.stored = countStoredFor(g)
-            g.countdown = getGenCountdown(g)
+        refreshGenCounts()
+        for i = 1, #gens do
+            gens[i].countdown = getGenCountdown(gens[i])
         end
 
+        if job ~= buildGen then return end
         if not buildGui() then return end
 
         do
@@ -1019,37 +1416,26 @@ local function build()
         end
         updateBeds()
 
-        terrainDirty = true
+        updateDrops(true)
+
         task.defer(function()
-            if cancelled then return end
+            if job ~= buildGen then return end
             refreshTerrain(true)
         end)
 
-        updateDrops(true)
-
-        -- 이벤트
-        local dropFolder = workspace:FindFirstChild("ItemDrops")
-        if dropFolder then
-            conns[#conns + 1] = dropFolder.ChildAdded:Connect(function() updateDrops() end)
-            conns[#conns + 1] = dropFolder.ChildRemoved:Connect(function() updateDrops() end)
-        end
-
-        local blocks = workspace:FindFirstChild("Blocks")
-        if blocks then
-            local queued = false
-            local function queue()
-                if queued then return end
-                queued = true
-                task.delay(0.6, function()
-                    queued = false
-                    if cancelled or not terrainLayer or not root or not root.Parent then return end
-                    terrainDirty = true
-                    if show_terrain.Enabled then refreshTerrain(true) end
-                end)
+        hookDropFolder(workspace:FindFirstChild("ItemDrops"))
+        hookBlocksFolder(workspace:FindFirstChild("Blocks"))
+        conns[#conns + 1] = workspace.ChildAdded:Connect(function(ch)
+            if job ~= buildGen then return end
+            if ch.Name == "ItemDrops" then hookDropFolder(ch) end
+            if ch.Name == "Blocks" then hookBlocksFolder(ch) end
+        end)
+        conns[#conns + 1] = workspace.DescendantAdded:Connect(function(inst)
+            if job ~= buildGen then return end
+            if inst:IsA("BasePart") and inst.Name == "Bed" then
+                queueBedRescan()
             end
-            conns[#conns + 1] = blocks.ChildAdded:Connect(queue)
-            conns[#conns + 1] = blocks.ChildRemoved:Connect(queue)
-        end
+        end)
 
         conns[#conns + 1] = Players.PlayerRemoving:Connect(function(pl)
             local m = pmark[pl]
@@ -1062,37 +1448,37 @@ local function build()
 
         if Profiler and Profiler.measure then
             conns[#conns + 1] = RunService.Heartbeat:Connect(function()
+                if job ~= buildGen then return end
                 Profiler:measure("module.Minimap.render", on_render)
             end)
         else
-            conns[#conns + 1] = RunService.Heartbeat:Connect(on_render)
+            conns[#conns + 1] = RunService.Heartbeat:Connect(function()
+                if job ~= buildGen then return end
+                on_render()
+            end)
         end
 
-        -- 느린 갱신 (stored / countdown)
         task.spawn(function()
-            local lastSync = 0
-            while not cancelled and gui and gui.Parent do
+            while job == buildGen and gui and gui.Parent do
                 task.wait(1)
+                if job ~= buildGen then break end
                 pcall(updateBeds)
                 for pl, m in pairs(pmark) do
                     pcall(function() m.ball.BackgroundColor3 = colorFor(pl) end)
                 end
+            end
+        end)
 
-                local now = os.clock()
-                if now - lastSync > 2 then
-                    lastSync = now
-                    local dirty = false
-                    for _, g in ipairs(gens) do
-                        local newStored = countStoredFor(g)
-                        if newStored ~= g.stored then
-                            g.stored = newStored
-                            dirty = true
-                        end
-                        g.countdown = getGenCountdown(g)
+        task.spawn(function()
+            while job == buildGen and gui and gui.Parent do
+                task.wait(2)
+                if job ~= buildGen then break end
+                if show_counts.Enabled then
+                    pcall(refreshGenCounts)
+                    for i = 1, #gens do
+                        gens[i].countdown = getGenCountdown(gens[i])
                     end
-                    if dirty and show_counts.Enabled then
-                        drawGenIcons()
-                    end
+                    pcall(updateGenLabels)
                 end
             end
         end)
