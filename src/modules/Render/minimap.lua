@@ -34,10 +34,11 @@ return function(deps)
             local ROOT_SIZE   = 338
             local MIN_SIZE    = 180
             local HEADER_H    = 28
-            local DRAG_TOP    = 9
+            local DRAG_TOP    = 8
             local TURN_RATE   = 7
             local COUNT_HZ    = 0.25
             local DROP_DEB    = 0.06
+            local GEN_RETRY   = 5
             local RING_R      = 0.44
             local MAX_RETRIES = 3
             local DROP_CELL   = 4
@@ -50,9 +51,9 @@ return function(deps)
             local ISLAND_R    = 40
             local TINT_TRANS  = 0.80
             local GRID_N      = 64
-            local PAD_STUDS   = 10
+            local PAD_STUDS   = 26
             local SNAP_ANG    = 0.0015
-            local MAP_FILL    = 0.96
+            local MAP_FILL    = 0.92
 
             local C_MAIN      = Color3.fromRGB(26, 25, 26)
             local C_MAIN_DARK = Color3.fromRGB(18, 17, 18)
@@ -89,11 +90,13 @@ return function(deps)
                 counts    = true,
                 lastCount = 0,
                 lastDrop  = 0,
+                lastGen   = 0,
             }
 
             local conns = {}
             local align = nil
 
+            local screenGui
             local root, header, canvas, northDot, contentRoot
             local terrainLayer, baseLayer, bedLayer, genLayer, dropLayer, hudLayer
 
@@ -105,9 +108,12 @@ return function(deps)
             local bedData     = {}
             local playerMarks = {}
 
-            local loopConn  = nil
-            local hookConn  = nil
+            local loopConn   = nil
+            local hookConn   = nil
             local buildToken = 0
+
+            local DRAG = { active = false, start = Vector2.new(), pos = Vector2.new() }
+            local RESIZE = nil
 
             local show_players, rotate_map, show_res, show_beds, show_terrain, show_counts
 
@@ -162,7 +168,6 @@ return function(deps)
                 return nil
             end
 
-            -- 다이아 정마름모 / 에메랄드 세로 눌린 마름모
             local function makeRhombus(kind, color, side, parent, z)
                 local holder = Instance.new("Frame")
                 holder.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -222,7 +227,7 @@ return function(deps)
             end
 
             ------------------------------------------------------------------
-            -- 좌표 변환
+            -- 좌표
             ------------------------------------------------------------------
             local function toMap(x, z)
                 local a = align
@@ -231,6 +236,12 @@ return function(deps)
                 local u = rx * a.ct - rz * a.st
                 local v = rx * a.st + rz * a.ct
                 return 0.5 + u / (2 * a.span), 0.5 + v / (2 * a.span)
+            end
+
+            local function dirToMap(dx, dz)
+                local a = align
+                if not a then return dx, dz end
+                return dx * a.ct - dz * a.st, dx * a.st + dz * a.ct
             end
 
             ------------------------------------------------------------------
@@ -283,8 +294,8 @@ return function(deps)
             end
 
             local function computeAlign()
-                local beds = CollectionService:GetTagged("bed")
-                if not beds or #beds == 0 then return false end
+                local ok, beds = pcall(function() return CollectionService:GetTagged("bed") end)
+                if not ok or not beds or #beds == 0 then return false end
 
                 local cx, cz, n, pts = 0, 0, 0, {}
                 for _, b in ipairs(beds) do
@@ -333,7 +344,7 @@ return function(deps)
             end
 
             ------------------------------------------------------------------
-            -- contentRoot (회전만 갱신)
+            -- contentRoot
             ------------------------------------------------------------------
             local function applyTransform()
                 if not align or not contentRoot then return end
@@ -963,7 +974,7 @@ return function(deps)
                     pivot.Name = "arrowPivot"
                     pivot.AnchorPoint = Vector2.new(0.5, 0.5)
                     pivot.Position = UDim2.fromScale(0.5, 0.5)
-                    pivot.Size = UDim2.fromOffset(size + 18, size + 18)
+                    pivot.Size = UDim2.fromOffset(size + 20, size + 20)
                     pivot.BackgroundTransparency = 1
                     pivot.BorderSizePixel = 0
                     pivot.ZIndex = 9
@@ -995,6 +1006,13 @@ return function(deps)
                 end
                 if not hudLayer.Visible then hudLayer.Visible = true end
 
+                local cam = workspace.CurrentCamera
+                local lx, lz = 0, -1
+                if cam then
+                    local lk = cam.CFrame.LookVector
+                    lx, lz = lk.X, lk.Z
+                end
+
                 for _, pl in ipairs(Players:GetPlayers()) do
                     local char = pl.Character
                     local rp = char and char:FindFirstChild("HumanoidRootPart")
@@ -1010,14 +1028,11 @@ return function(deps)
                         if not m.ball.Visible then m.ball.Visible = true end
 
                         if m.pivot then
-                            local cam = workspace.CurrentCamera
-                            if cam then
-                                local lk = cam.CFrame.LookVector
-                                local ang = math.deg(math.atan2(lk.X, -lk.Z))
-                                if math.abs(ang - m.lastAng) > 0.5 then
-                                    m.lastAng = ang
-                                    m.pivot.Rotation = ang
-                                end
+                            local du, dv = dirToMap(lx, lz)
+                            local ang = math.deg(math.atan2(du, -dv))
+                            if math.abs(ang - m.lastAng) > 0.4 then
+                                m.lastAng = ang
+                                m.pivot.Rotation = ang
                             end
                         end
                     elseif m then
@@ -1050,95 +1065,109 @@ return function(deps)
                 end
             end
 
-            local dragging, dragStart, dragPos = false, nil, nil
+            local function inHeader(px, py)
+                if not root then return false end
+                local ap = root.AbsolutePosition
+                local asz = root.AbsoluteSize
+                if px < ap.X or px > ap.X + asz.X then return false end
+                if py < ap.Y + DRAG_TOP or py > ap.Y + HEADER_H then return false end
+                return true
+            end
 
-            local function bindDrag()
+            local function beginDrag(px, py)
+                if not root then return end
+                DRAG.active = true
+                DRAG.start  = Vector2.new(px, py)
+                DRAG.pos    = Vector2.new(root.Position.X.Offset, root.Position.Y.Offset)
+            end
+
+            local function bindInput()
                 addConn(UserInputService.InputBegan:Connect(function(input)
-                    if not root then return end
                     local t = input.UserInputType
                     if t ~= Enum.UserInputType.MouseButton1
                     and t ~= Enum.UserInputType.Touch then return end
-
-                    local ap = root.AbsolutePosition
-                    local asz = root.AbsoluteSize
+                    if RESIZE and RESIZE.active then return end
                     local p = input.Position
-                    if p.X < ap.X or p.X > ap.X + asz.X then return end
-                    if p.Y < ap.Y + DRAG_TOP or p.Y > ap.Y + HEADER_H then return end
-
-                    dragging  = true
-                    dragStart = Vector2.new(p.X, p.Y)
-                    dragPos   = Vector2.new(
-                        root.Position.X.Offset,
-                        root.Position.Y.Offset
-                    )
+                    if inHeader(p.X, p.Y) then
+                        beginDrag(p.X, p.Y)
+                    end
                 end))
 
                 addConn(UserInputService.InputChanged:Connect(function(input)
-                    if not dragging or not root then return end
                     local t = input.UserInputType
                     if t ~= Enum.UserInputType.MouseMovement
                     and t ~= Enum.UserInputType.Touch then return end
-                    local d = input.Position
-                    root.Position = UDim2.fromOffset(
-                        dragPos.X + (d.X - dragStart.X),
-                        dragPos.Y + (d.Y - dragStart.Y)
-                    )
+                    if not root then return end
+
+                    if DRAG.active then
+                        local p = input.Position
+                        root.Position = UDim2.fromOffset(
+                            DRAG.pos.X + (p.X - DRAG.start.X),
+                            DRAG.pos.Y + (p.Y - DRAG.start.Y)
+                        )
+                    end
+
+                    if RESIZE and RESIZE.active then
+                        local p = input.Position
+                        local dx, dy = p.X - RESIZE.mx, p.Y - RESIZE.my
+                        local w, h = RESIZE.w, RESIZE.h
+                        if RESIZE.ax == 1 then w = w + dx elseif RESIZE.ax == 0 then w = w - dx end
+                        if RESIZE.ay == 1 then h = h + dy elseif RESIZE.ay == 0 then h = h - dy end
+                        w = math.clamp(w, MIN_SIZE, 900)
+                        h = math.clamp(h, MIN_SIZE, 900)
+                        root.Size = UDim2.fromOffset(w, h)
+                        local nw, nh = root.AbsoluteSize.X, root.AbsoluteSize.Y
+                        local px, py = RESIZE.px, RESIZE.py
+                        if RESIZE.ax == 0 then px = px + (RESIZE.w - nw) end
+                        if RESIZE.ay == 0 then py = py + (RESIZE.h - nh) end
+                        root.Position = UDim2.fromOffset(px, py)
+                    end
                 end))
 
                 addConn(UserInputService.InputEnded:Connect(function(input)
-                    if not dragging then return end
                     local t = input.UserInputType
-                    if t == Enum.UserInputType.MouseButton1
-                    or t == Enum.UserInputType.Touch then
-                        dragging = false
+                    if t ~= Enum.UserInputType.MouseButton1
+                    and t ~= Enum.UserInputType.Touch then return end
+                    if DRAG.active then
+                        DRAG.active = false
+                        clampRoot()
+                    end
+                    if RESIZE and RESIZE.active then
+                        RESIZE.active = false
                         clampRoot()
                     end
                 end))
             end
 
             local function bindResize(f, ax, ay)
-                local resizing, sSize, sPos, sMouse = false, nil, nil, nil
                 addConn(f.InputBegan:Connect(function(input)
                     local t = input.UserInputType
-                    if t == Enum.UserInputType.MouseButton1
-                    or t == Enum.UserInputType.Touch then
-                        resizing = true
-                        sSize  = root.AbsoluteSize
-                        sPos   = Vector2.new(root.Position.X.Offset, root.Position.Y.Offset)
-                        sMouse = Vector2.new(input.Position.X, input.Position.Y)
-                    end
-                end))
-                addConn(UserInputService.InputChanged:Connect(function(input)
-                    if not resizing or not root then return end
-                    local t = input.UserInputType
-                    if t ~= Enum.UserInputType.MouseMovement
+                    if t ~= Enum.UserInputType.MouseButton1
                     and t ~= Enum.UserInputType.Touch then return end
-                    local d = input.Position
-                    local dx, dy = d.X - sMouse.X, d.Y - sMouse.Y
-                    local w, h = sSize.X, sSize.Y
-                    if ax == 1 then w = w + dx elseif ax == 0 then w = w - dx end
-                    if ay == 1 then h = h + dy elseif ay == 0 then h = h - dy end
-                    w = math.clamp(w, MIN_SIZE, 900)
-                    h = math.clamp(h, MIN_SIZE, 900)
-                    root.Size = UDim2.fromOffset(w, h)
-                    local nw, nh = root.AbsoluteSize.X, root.AbsoluteSize.Y
-                    local px, py = sPos.X, sPos.Y
-                    if ax == 0 then px = px + (sSize.X - nw) end
-                    if ay == 0 then py = py + (sSize.Y - nh) end
-                    root.Position = UDim2.fromOffset(px, py)
-                end))
-                addConn(UserInputService.InputEnded:Connect(function(input)
-                    if not resizing then return end
-                    local t = input.UserInputType
-                    if t == Enum.UserInputType.MouseButton1
-                    or t == Enum.UserInputType.Touch then
-                        resizing = false
-                        clampRoot()
-                    end
+                    if not root then return end
+                    DRAG.active = false
+                    RESIZE = {
+                        active = true, ax = ax, ay = ay,
+                        w = root.AbsoluteSize.X, h = root.AbsoluteSize.Y,
+                        px = root.Position.X.Offset, py = root.Position.Y.Offset,
+                        mx = input.Position.X, my = input.Position.Y,
+                    }
                 end))
             end
 
             local function createPanel()
+                local parentGui
+                local okH, h = pcall(function() return gethui and gethui() end)
+                if okH and h then parentGui = h else parentGui = game:GetService("CoreGui") end
+
+                screenGui = Instance.new("ScreenGui")
+                screenGui.Name = "HV4_Minimap"
+                screenGui.ResetOnSpawn = false
+                screenGui.IgnoreGuiInset = true
+                screenGui.DisplayOrder = 100
+                screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+                screenGui.Parent = parentGui
+
                 root = Instance.new("Frame")
                 root.Name = "Minimap"
                 root.Position = UDim2.fromOffset(20, 20)
@@ -1148,7 +1177,7 @@ return function(deps)
                 root.Active = true
                 root.ClipsDescendants = true
                 root.ZIndex = 5
-                root.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+                root.Parent = screenGui
                 mkCorner(root, 8)
                 mkStroke(root, C_STROKE, 1, 0)
 
@@ -1235,20 +1264,20 @@ return function(deps)
                     { 0,   1,   UDim2.fromOffset(10, 10), UDim2.new(0, -4, 1, -6),  Enum.UICursorShape.SizeNESW },
                     { 1,   1,   UDim2.fromOffset(10, 10), UDim2.new(1, -6, 1, -6),  Enum.UICursorShape.SizeNWSE },
                 }
-                for _, h in ipairs(handles) do
+                for _, hh in ipairs(handles) do
                     local f = Instance.new("Frame")
                     f.Name = "rz"
                     f.BackgroundTransparency = 1
-                    f.AnchorPoint = Vector2.new(h[1], h[2])
-                    f.Position = h[4]
-                    f.Size = h[3]
+                    f.AnchorPoint = Vector2.new(hh[1], hh[2])
+                    f.Position = hh[4]
+                    f.Size = hh[3]
                     f.ZIndex = 30
                     f.Active = true
                     f.Parent = root
-                    bindResize(f, h[1], h[2])
+                    bindResize(f, hh[1], hh[2])
                 end
 
-                bindDrag()
+                bindInput()
 
                 addConn(root:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
                     updateContentSize()
@@ -1325,25 +1354,24 @@ return function(deps)
                         if ok and list and #list > 0 then
                             assignBedTeams(list)
                             bedData = list
-                            if not align then
-                                if not computeAlign() then
-                                    task.wait(3)
-                                    tries = tries + 1
-                                    continue
+                            local haveAlign = align ~= nil
+                            if not haveAlign then
+                                haveAlign = computeAlign()
+                            end
+                            if haveAlign then
+                                pcall(rasterizeTerrain)
+                                buildTerrainFrames()
+                                buildIslandFrames()
+                                rebuildBedMarks()
+                                if northDot and align then
+                                    local a = align
+                                    northDot.Position = UDim2.fromScale(
+                                        0.5 + a.st * RING_R,
+                                        0.5 - a.ct * RING_R
+                                    )
                                 end
+                                applyTransform()
                             end
-                            pcall(rasterizeTerrain)
-                            buildTerrainFrames()
-                            buildIslandFrames()
-                            rebuildBedMarks()
-                            if northDot and align then
-                                local a = align
-                                northDot.Position = UDim2.fromScale(
-                                    0.5 + a.st * RING_R,
-                                    0.5 - a.ct * RING_R
-                                )
-                            end
-                            applyTransform()
                             break
                         end
                         task.wait(3)
@@ -1354,25 +1382,45 @@ return function(deps)
             end
 
             ------------------------------------------------------------------
-            -- 루프 / 훅 (켤 때마다 재연결)
+            -- 루프
             ------------------------------------------------------------------
+            local function ensureAlign()
+                if align then return true end
+                if loadAlign() then return true end
+                return computeAlign()
+            end
+
+            local function runLoop(dt)
+                if not ST.on then return end
+                if not root then return end
+                if not ensureAlign() then return end
+                if dt > 0.2 then dt = 0.2 end
+
+                updateViewRotation(dt)
+                updatePlayers()
+
+                local now = tick()
+                if now - ST.lastCount >= COUNT_HZ then
+                    ST.lastCount = now
+                    if ST.res then
+                        updateGenLabels()
+                        updateDrops(false)
+                    end
+                end
+
+                if ST.res and #genList == 0 and (now - ST.lastGen) > GEN_RETRY then
+                    ST.lastGen = now
+                    pcall(rebuildGenMarks)
+                    updateGenLabels()
+                end
+            end
+
             local function startLoop()
                 if loopConn then return end
                 loopConn = RunService.RenderStepped:Connect(function(dt)
-                    if not ST.on then return end
-                    if not align then return end
-                    if dt > 0.2 then dt = 0.2 end
-
-                    updateViewRotation(dt)
-                    updatePlayers()
-
-                    local now = tick()
-                    if now - ST.lastCount >= COUNT_HZ then
-                        ST.lastCount = now
-                        if ST.res then
-                            updateGenLabels()
-                            updateDrops(false)
-                        end
+                    local ok, err = pcall(runLoop, dt)
+                    if not ok then
+                        warn("[Minimap] loop: " .. tostring(err))
                     end
                 end)
             end
@@ -1386,7 +1434,10 @@ return function(deps)
 
             local function startHooks()
                 if hookConn then return end
-                local sig = CollectionService:GetInstanceAddedSignal("bed")
+                local ok, sig = pcall(function()
+                    return CollectionService:GetInstanceAddedSignal("bed")
+                end)
+                if not ok or not sig then return end
                 hookConn = sig:Connect(function()
                     task.delay(1, autoRebuild)
                 end)
@@ -1407,7 +1458,9 @@ return function(deps)
                 stopLoop()
                 stopHooks()
                 eachConn()
+                if screenGui then pcall(function() screenGui:Destroy() end) end
                 if root then pcall(function() root:Destroy() end) end
+                screenGui = nil
                 root, header, canvas, northDot, contentRoot = nil, nil, nil, nil, nil
                 terrainLayer, baseLayer, bedLayer, genLayer, dropLayer, hudLayer =
                     nil, nil, nil, nil, nil, nil
@@ -1416,7 +1469,8 @@ return function(deps)
                 table.clear(bedData)
                 table.clear(playerMarks)
                 table.clear(terrainGrid)
-                dragging = false
+                DRAG.active = false
+                RESIZE = nil
                 ST.busy = false
             end
 
@@ -1457,6 +1511,7 @@ return function(deps)
                     if ST.res then
                         updateGenLabels()
                         updateDrops(true)
+                        ST.lastGen = 0
                     end
                 end,
             })
@@ -1507,13 +1562,17 @@ return function(deps)
                 if enabled then
                     ST.on = true
                     ST.lastCount = 0
+                    ST.lastGen = 0
+
                     if not root then
-                        local okPanel = pcall(createPanel)
+                        local okPanel, errPanel = pcall(createPanel)
                         if not okPanel then
-                            warn("[Minimap] panel failed")
+                            warn("[Minimap] panel: " .. tostring(errPanel))
+                            ST.on = false
                             return
                         end
                     end
+
                     updateContentSize()
                     applyTransform()
 
