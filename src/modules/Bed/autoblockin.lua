@@ -1,26 +1,36 @@
 --!nocheck
 return function(deps)
-    local helpers, profiler, env, services, notify, config, store, wallcheck,
-          entity, remotes, hotbar, prediction, draw, guidraw, icons, core = ...
+    local helpers    = deps.helpers
+    local profiler   = deps.profiler
+    local env        = deps.env
+    local services   = deps.services
+    local notify     = deps.notify
+    local config     = deps.config
+    local store      = deps.store
+    local wallcheck  = deps.wallcheck
+    local entity     = deps.entity
+    local remotes    = deps.remotes
+    local hotbar     = deps.hotbar
+    local prediction = deps.prediction
+    local draw       = deps.draw
+    local guidraw    = deps.guidraw
+    local icons      = deps.icons
+    local core       = deps.core
 
-    local module_AutoBlockIn = (function()
+    local module_autoblockin = (function()
         return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
-
             -- ============ 상수 ============
             local CELL = 3
             local EPS = 1e-4
             local UP = Vector3.new(0, 1, 0)
-
             local MAX_MISS = 5
             local MIN_DELAY = 0.20
             local MAX_DELAY = 0.40
             local DEF_DIST = 3
             local DEF_ATTACH = 4
             local DEF_DELAY = 0.28
-
             local HL_FILL = Color3.fromRGB(255, 48, 48)
             local HL_LINE = Color3.fromRGB(255, 96, 96)
-
             local CHUNK = 9
 
             -- ============ 알림 ============
@@ -35,7 +45,9 @@ return function(deps)
             -- ============ 상태 ============
             local ST = {
                 on = false, gen = 0, conns = {},
-                busy = false, placing = false, ticking = false, slotBusy = false,
+                busy = false, busyToken = nil,
+                placing = false, placingToken = nil,
+                ticking = false, slotBusy = false,
                 phase = "idle",
                 opt = {
                     live = true, attach = DEF_ATTACH, refill = true,
@@ -72,57 +84,45 @@ return function(deps)
                 if v == nil then return fb end
                 return v
             end
-
             local setupPhaseMine, teardownPhaseMine
 
             -- ============ 옵션 ============
             local liveOpt = handle:CreateToggle({ Name = "Live scan", Default = true,
                 Tooltip = "Rescan the bed defense every second while idle.",
                 Function = function(v) ST.opt.live = (v == true) end })
-
             local attachOpt = handle:CreateSlider({ Name = "Attach range",
                 Min = 2, Max = 8, Decimal = 1, Default = DEF_ATTACH, Suffix = " studs",
                 Tooltip = "Start block-in the moment you touch the defense.",
                 Function = function(v) ST.opt.attach = tonumber(v) or DEF_ATTACH end })
-
             local refillOpt = handle:CreateToggle({ Name = "Instant refill", Default = true,
                 Tooltip = "Re-place a block-in block the instant it breaks.",
                 Function = function(v) ST.opt.refill = (v == true) end })
-
             local tunnelOpt = handle:CreateToggle({ Name = "Auto tunnel", Default = true,
                 Tooltip = "Mine through the defense and advance cell by cell.",
                 Function = function(v) ST.opt.tunnel = (v == true) end })
-
             local encloseOpt = handle:CreateToggle({ Name = "Full enclose", Default = true,
                 Tooltip = "Wrap every side of your body except the mining front.",
                 Function = function(v) ST.opt.enclose = (v == true) end })
-
             local toolOpt = handle:CreateToggle({ Name = "Auto tool", Default = true,
                 Tooltip = "Switch to the correct tool for each layer material.",
                 Function = function(v) ST.opt.tool = (v == true) end })
-
             local directOpt = handle:CreateToggle({ Name = "Direct bed break", Default = true,
                 Tooltip = "Skip enclose when the defense is one layer or less.",
                 Function = function(v) ST.opt.direct = (v == true) end })
-
             local hlOpt = handle:CreateToggle({ Name = "Highlight", Default = true,
                 Tooltip = "Draw a red box on the best entry point.",
                 Function = function(v) ST.opt.hl = (v == true) end })
-
             local distOpt = handle:CreateSlider({ Name = "Break distance",
                 Min = 1, Max = 6, Decimal = 0, Default = DEF_DIST, Suffix = " blocks",
                 Tooltip = "Break the bed once you are this close.",
                 Function = function(v) ST.opt.dist = tonumber(v) or DEF_DIST end })
-
             local bdelayOpt = handle:CreateSlider({ Name = "Break interval",
                 Min = MIN_DELAY, Max = MAX_DELAY, Decimal = 2, Default = DEF_DELAY, Suffix = "s",
                 Tooltip = "Delay between block breaks. Game cooldown is 0.30s.",
                 Function = function(v) ST.opt.bdelay = tonumber(v) or DEF_DELAY end })
-
             local learnOpt = handle:CreateToggle({ Name = "Learn placement", Default = false,
                 Tooltip = "Record one manual block placement as the template.",
                 Function = function(v) ST.opt.learn = (v == true) end })
-
             local phaseOpt = handle:CreateToggle({ Name = "Mine through players", Default = true,
                 Tooltip = "Ignore player bodies during block queries.",
                 Function = function(v)
@@ -141,7 +141,6 @@ return function(deps)
             ST.opt.hl = readToggle(hlOpt, ST.opt.hl)
             ST.opt.learn = readToggle(learnOpt, ST.opt.learn)
             ST.opt.phaseMine = readToggle(phaseOpt, ST.opt.phaseMine)
-
             ST.opt.attach = readSlider(attachOpt, ST.opt.attach)
             ST.opt.dist = readSlider(distOpt, ST.opt.dist)
             ST.opt.bdelay = readSlider(bdelayOpt, ST.opt.bdelay)
@@ -312,7 +311,6 @@ return function(deps)
                 end
                 return false
             end
-
             local function learnHotbar()
                 if ST.slotBusy then return ST.hotbarMap end
                 ST.slotBusy = true
@@ -333,7 +331,6 @@ return function(deps)
                 ST.slotBusy = false
                 return map
             end
-
             local function equipKind(kind)
                 if not ST.opt.tool then return false end
                 if ST.slotBusy then return false end
@@ -369,7 +366,6 @@ return function(deps)
                 ST.slotBusy = false
                 return false
             end
-
             local function equipByName(name)
                 if not name then return false end
                 if ST.slotBusy then return false end
@@ -870,6 +866,20 @@ return function(deps)
             end
 
             -- ============ PhaseMine ============
+            local function applyQuery(part, ignored)
+                if not part or not part.Parent then return end
+                if ST.gqu then
+                    local fn = ST.gqu.setQueryIgnored
+                    if type(fn) == "function" then
+                        local ok = pcall(fn, part, ignored)
+                        if not ok then
+                            pcall(function() ST.gqu:setQueryIgnored(part, ignored) end)
+                        end
+                    end
+                end
+                pcall(function() part.CanQuery = not ignored end)
+            end
+
             setupPhaseMine = function()
                 if not ST.opt.phaseMine then return end
                 local players = getSvc("Players")
@@ -894,30 +904,16 @@ return function(deps)
                 if not ST.gqu then
                     nmsg("warn", "AutoBlockIn: query util missing, using CanQuery")
                 end
-
-                local function setQ(part, state)
-                    if not part or not part.Parent then return end
-                    if ST.gqu then
-                        local fn = ST.gqu.setQueryIgnored
-                        if type(fn) == "function" then
-                            pcall(function() ST.gqu:setQueryIgnored(part, state) end)
-                            return
-                        end
-                    end
-                    pcall(function() part.CanQuery = not state end)
-                end
-
                 local function markChar(char)
                     if not char or ST.phaseMarked[char] then return end
                     ST.phaseMarked[char] = true
                     for _, d in ipairs(char:GetDescendants()) do
                         if d:IsA("BasePart") and not ST.phaseParts[d] then
                             ST.phaseParts[d] = true
-                            setQ(d, true)
+                            applyQuery(d, true)
                         end
                     end
                 end
-
                 local function watch(pl)
                     if not pl or pl == players.LocalPlayer then return end
                     table.insert(ST.conns, pl.CharacterAdded:Connect(function(ch)
@@ -928,35 +924,25 @@ return function(deps)
                     end))
                     if pl.Character then markChar(pl.Character) end
                 end
-
                 for _, pl in ipairs(players:GetPlayers()) do watch(pl) end
                 table.insert(ST.conns, players.PlayerAdded:Connect(function(pl)
                     if ST.on then watch(pl) end
                 end))
             end
-
             teardownPhaseMine = function()
                 for char in pairs(ST.phaseMarked) do
                     local ok, desc = pcall(function() return char:GetDescendants() end)
                     if ok and desc then
                         for _, d in ipairs(desc) do
                             if d:IsA("BasePart") and ST.phaseParts[d] then
-                                if ST.gqu and type(ST.gqu.setQueryIgnored) == "function" then
-                                    pcall(function() ST.gqu:setQueryIgnored(d, false) end)
-                                end
-                                pcall(function() d.CanQuery = true end)
+                                applyQuery(d, false)
                                 ST.phaseParts[d] = nil
                             end
                         end
                     end
                 end
                 for p in pairs(ST.phaseParts) do
-                    if p.Parent then
-                        if ST.gqu and type(ST.gqu.setQueryIgnored) == "function" then
-                            pcall(function() ST.gqu:setQueryIgnored(p, false) end)
-                        end
-                        pcall(function() p.CanQuery = true end)
-                    end
+                    if p.Parent then applyQuery(p, false) end
                 end
                 ST.phaseMarked = {}
                 ST.phaseParts = {}
@@ -1044,12 +1030,15 @@ return function(deps)
                     hitPosition = worldPos + Vector3.new(0, CELL * 0.5, 0),
                     hitNormal = UP,
                 }
+                local token = {}
                 ST.busy = true
+                ST.busyToken = token
                 ST.lastBreak = os.clock()
                 local gen = ST.gen
                 task.delay(2, function()
-                    if ST.on and ST.gen == gen and ST.busy then
+                    if ST.on and ST.gen == gen and ST.busyToken == token then
                         ST.busy = false
+                        ST.busyToken = nil
                     end
                 end)
                 task.spawn(function()
@@ -1057,7 +1046,10 @@ return function(deps)
                         ST.damageRemote:InvokeServer(payload)
                     end)
                     if not ST.on or ST.gen ~= gen then return end
-                    ST.busy = false
+                    if ST.busyToken == token then
+                        ST.busy = false
+                        ST.busyToken = nil
+                    end
                     if not ok then
                         ST.missStreak = (ST.missStreak or 0) + 1
                         if ST.missStreak >= MAX_MISS then
@@ -1070,7 +1062,6 @@ return function(deps)
                     end
                 end)
             end
-
             local function executePlace(job, blockName)
                 if not ST.placeRemote or not job or not job.cell then return false end
                 if ST.placing then return false end
@@ -1078,12 +1069,15 @@ return function(deps)
                 local payload = buildPlacePayload(
                     blockName, job.cell, world, job.normal or UP, ST.schemaIdx)
                 if not payload then return false end
+                local token = {}
                 ST.placing = true
+                ST.placingToken = token
                 ST.lastPlace = os.clock()
                 local gen = ST.gen
                 task.delay(2, function()
-                    if ST.on and ST.gen == gen and ST.placing then
+                    if ST.on and ST.gen == gen and ST.placingToken == token then
                         ST.placing = false
+                        ST.placingToken = nil
                     end
                 end)
                 task.spawn(function()
@@ -1091,7 +1085,10 @@ return function(deps)
                         ST.placeRemote:InvokeServer(payload)
                     end)
                     if not ST.on or ST.gen ~= gen then return end
-                    ST.placing = false
+                    if ST.placingToken == token then
+                        ST.placing = false
+                        ST.placingToken = nil
+                    end
                     if not ok then
                         ST.tplMiss = (ST.tplMiss or 0) + 1
                         if ST.tplMiss >= 3 then
@@ -1133,7 +1130,6 @@ return function(deps)
                     end
                 end
                 local lCell = Vector3.new(-dCell.Z, 0, dCell.X)
-
                 local offsets = {
                     { dx = -dCell.X, dz = -dCell.Z, tag = "back" },
                     { dx =  lCell.X, dz =  lCell.Z, tag = "left" },
@@ -1141,7 +1137,6 @@ return function(deps)
                     { dx = -dCell.X + lCell.X, dz = -dCell.Z + lCell.Z, tag = "bl" },
                     { dx = -dCell.X - lCell.X, dz = -dCell.Z - lCell.Z, tag = "br" },
                 }
-
                 ST.placeQueue = ST.placeQueue or {}
                 local ran = {}
                 for _, off in ipairs(offsets) do
@@ -1209,9 +1204,7 @@ return function(deps)
                 toBed = Vector3.new(toBed.X, 0, toBed.Z)
                 if toBed.Magnitude < 0.1 then return end
                 local dir = toBed.Unit
-
                 if not skipWalls then queueWalls(myPos, dir) end
-
                 local bestTarget, bestD = nil, math.huge
                 for _, p in ipairs(spatialQuery(myPos + dir * 6, 6)) do
                     if p.Parent and not bed.parts[p] then
@@ -1281,10 +1274,8 @@ return function(deps)
                 if ST.ticking then return end
                 if ST.busy or ST.placing then return end
                 if ST.bedless then return end
-
                 ST.ticking = true
                 local ok, err = pcall(function()
-
                     local hand = handName()
                     if not hand then return end
                     if isSword(hand) then
@@ -1298,23 +1289,18 @@ return function(deps)
                         ST.phase = "idle"
                         return
                     end
-
                     local hrp = getMyHRP()
                     if not hrp then return end
                     local myPos = hrp.Position
-
                     if ST.opt.refill and processRefill(hand, myPos) then return end
                     if processPlaceQueue(hand) then return end
-
                     if not hKind then return end
                     if os.clock() - (ST.lastBreak or 0) < (ST.adaptDelay or ST.opt.bdelay) then
                         return
                     end
-
                     local bed, bedDist = pickTargetBed()
                     if not bed then return end
                     ST.target = bed
-
                     if bed.open then
                         if bedDist <= CELL * ST.opt.dist then
                             ST.phase = "break"
@@ -1324,7 +1310,6 @@ return function(deps)
                         end
                         return
                     end
-
                     if not ST.opt.tunnel then
                         ST.phase = "approach"
                         return
@@ -1355,13 +1340,11 @@ return function(deps)
 
             -- ============ build / teardown ============
             local build, teardown
-
             build = function()
                 if ST.on then return end
                 ST.on = true
                 ST.gen = ST.gen + 1
                 local gen = ST.gen
-
                 ST.conns = {}
                 ST.spatial = {}
                 ST.myCells = {}
@@ -1370,7 +1353,9 @@ return function(deps)
                 ST.phaseMarked = {}
                 ST.phaseParts = {}
                 ST.placing = false
+                ST.placingToken = nil
                 ST.busy = false
+                ST.busyToken = nil
                 ST.ticking = false
                 ST.slotBusy = false
                 ST.myName = 0
@@ -1426,7 +1411,6 @@ return function(deps)
                 end
 
                 buildSpatial()
-
                 table.insert(ST.conns, blocksFolder.ChildAdded:Connect(function(p)
                     if not ST.on or ST.gen ~= gen then return end
                     onAdded(p)
@@ -1435,7 +1419,6 @@ return function(deps)
                     if not ST.on or ST.gen ~= gen then return end
                     onRemoved(p)
                 end))
-
                 for _, p in ipairs(blocksFolder:GetChildren()) do
                     trackMyBlock(p)
                 end
@@ -1537,7 +1520,9 @@ return function(deps)
                 ST.conns = {}
                 destroyHighlight()
                 ST.busy = false
+                ST.busyToken = nil
                 ST.placing = false
+                ST.placingToken = nil
                 ST.ticking = false
                 ST.slotBusy = false
                 ST.phase = "idle"
@@ -1556,5 +1541,5 @@ return function(deps)
         end
     end)()
 
-    return module_AutoBlockIn
+    return module_autoblockin
 end
