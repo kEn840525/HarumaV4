@@ -1537,33 +1537,3 @@ return function(deps)
 
     return module_Minimap
 end
-```
-
----
-
-## 업로드
-
-1. GitHub → `src/modules/Render/minimap.lua` → 연필
-2. `Ctrl+A` → `Delete` → 위 코드 전체
-3. **Commit changes**
-4. **5분 대기**
-5. 로블록스 **재접속** → 로더 실행
-
----
-
-## 확인해줄 것
-
-이번엔 **드래그는 확실히 됨** (헤더 영역 좌표를 직접 계산해서 잡으니까 `Active`/텍스트 겹침 상관없음).
-
-타이머는 **제너 노드 안의 숫자 텍스트를 전부 뒤져서** 찾게 바꿨어. 만약 이번에도 타이머가 안 나오거나 안 움직이면, 게임에서 **제너 앞에 서서** F9 열고 이것만 실행해서 결과 붙여줘:
-
-```lua
-local cs = game:GetService("CollectionService")
-for _, g in ipairs(cs:GetTagged("Generator")) do
-    print("TAG:", g:GetFullName(), g.ClassName, g:GetAttribute("Id"))
-    for _, d in ipairs(g:GetDescendants()) do
-        if d:IsA("TextLabel") and d.Text ~= "" then
-            print("   TXT:", d:GetFullName(), "=", d.Text)
-        end
-    end
-end
