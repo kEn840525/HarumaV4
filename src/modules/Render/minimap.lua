@@ -19,44 +19,57 @@ return function(deps)
 
     local module_minimap = (function()
         return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
-            local Players          = game:GetService("Players")
-            local Teams            = game:GetService("Teams")
-            local RunService       = game:GetService("RunService")
-            local UserInputService = game:GetService("UserInputService")
-            local CollectionService= game:GetService("CollectionService")
-            local Profiler         = profiler
+            local Players           = game:GetService("Players")
+            local Teams             = game:GetService("Teams")
+            local RunService        = game:GetService("RunService")
+            local UserInputService  = game:GetService("UserInputService")
+            local CollectionService = game:GetService("CollectionService")
+            local Profiler          = profiler
 
             -- ═══════════════════════════════════════════════════
-            -- 상수 / 색
+            -- 색 / 상수
             -- ═══════════════════════════════════════════════════
             local MAIN       = Color3.fromRGB(26, 25, 26)
-            local MAIN_LIGHT = Color3.fromRGB(38, 37, 38)
             local MAIN_DARK  = Color3.fromRGB(18, 17, 18)
             local TEXT       = Color3.fromRGB(200, 200, 200)
             local TEXT_DIM   = Color3.fromRGB(140, 140, 140)
             local STROKE_COL = Color3.fromRGB(55, 54, 55)
             local GUI_ACCENT = Color3.fromHSV(0.46, 0.96, 0.52)
-            local COL_DIA    = Color3.fromRGB(90, 190, 255)
-            local COL_EME    = Color3.fromRGB(60, 220, 120)
-            local COL_IRON   = Color3.fromRGB(235, 235, 235)
+            local COL_DIA    = Color3.fromRGB(105, 200, 255)
+            local COL_EME    = Color3.fromRGB(75, 235, 145)
+            local COL_UNK    = Color3.fromRGB(150, 150, 150)
+            local COL_CD     = Color3.fromRGB(255, 214, 110)
+            local PILL_BG    = Color3.fromRGB(10, 10, 12)
             local TERR_A     = Color3.fromRGB(30, 32, 38)
             local TERR_B     = Color3.fromRGB(45, 48, 56)
             local TERR_C     = Color3.fromRGB(60, 64, 74)
-            local MIN_SIZE   = 140
-            local MAX_RETRIES= 3
 
-            local MAP_K      = 1 / math.sqrt(2)   -- 회전 시 모서리 잘림 방지 축소율
-            local TURN_RATE  = 14                 -- 회전 스무딩(클수록 빠름)
-            local COUNT_HZ   = 0.25               -- 제너 카운트 갱신 주기(초)
-            local DROP_DEB   = 0.06               -- 드롭 점 갱신 디바운스
-            local RING_R     = 0.44               -- 나침반 점 반지름(고정)
+            local ROOT_SIZE  = 338
+            local MIN_SIZE   = 180
+            local MAP_K      = 1 / math.sqrt(2)
+            local TURN_RATE  = 9
+            local K_RATE     = 10
+            local COUNT_HZ   = 0.25
+            local DROP_DEB   = 0.06
+            local RING_R     = 0.44
+            local MAX_RETRIES= 3
+            local DROP_CELL  = 4
+            local GEN_SIDE   = 17
+            local DROP_SIDE  = 6
+            local BED_W      = 20
+            local BED_H      = 27
+            local CH_ME      = 27
+            local CH_OTHER   = 14
+            local BASE_R_STUDS = 21          -- 기지 원 반지름(스터드). 14로 바꾸면 반지름 14
+            local BASE_R_TRANS = 0.82        -- 기지 원 투명도
+            local GRID_N     = 64
 
             -- ═══════════════════════════════════════════════════
             -- 상태
             -- ═══════════════════════════════════════════════════
             local conns          = {}
             local gui, root, canvas
-            local terrainLayer, bedLayer, genLayer, dropLayer, hudLayer
+            local terrainLayer, baseLayer, bedLayer, genLayer, dropLayer, hudLayer
             local pmark          = {}
             local bedMarks       = {}
             local dropFrames     = {}
@@ -65,7 +78,7 @@ return function(deps)
             local align          = nil
             local teamColorsG    = {}
             local bedColorByTeam = {}
-            local gridN          = 64
+            local gridN          = GRID_N
             local cellY          = {}
             local terrainDirty   = true
             local terrainBusy    = false
@@ -79,18 +92,8 @@ return function(deps)
             -- 전방 선언
             -- ═══════════════════════════════════════════════════
             local updateDrops, updateBeds, refreshTerrain, drawGenIcons, updateGenLabels
-            local refreshGenCounts, getGenCountdown
-            local layoutWorld, applyTerrainView, updateViewRotation, queueGenRefresh
-
-            local headerBtnList = {}
-            local function syncHeaderButtons()
-                for i = 1, #headerBtnList do
-                    local e = headerBtnList[i]
-                    if e.btn and e.btn.Parent then
-                        e.btn.TextColor3 = e.ref.Enabled and GUI_ACCENT or TEXT_DIM
-                    end
-                end
-            end
+            local updateGenCountdowns, getGenCountdown
+            local layoutWorld, applyTerrainView, updateViewRotation, queueDropRefresh
 
             -- ═══════════════════════════════════════════════════
             -- 옵션
@@ -100,59 +103,66 @@ return function(deps)
                 Default = true,
                 Tooltip = "Team-colored dots + smooth V heading",
             })
-
             local rotate_map
             rotate_map = handle:CreateToggle({
                 Name = "Rotate with player",
                 Default = true,
                 Tooltip = "Map turns so the direction you look is always up",
                 Function = function()
-                    if root and layoutWorld then layoutWorld() end
+                    if root and updateViewRotation then
+                        updateViewRotation(0.016)
+                        if layoutWorld then layoutWorld() end
+                    end
                 end,
             })
-
             local show_resources = handle:CreateToggle({
                 Name = "Show resources",
                 Default = true,
-                Tooltip = "Generators + stacked drops (xN)",
+                Tooltip = "Diamond / emerald drops anywhere on the map (iron excluded)",
                 Function = function()
-                    syncHeaderButtons()
                     if root and updateDrops then updateDrops(true) end
                 end,
             })
-
             local show_beds = handle:CreateToggle({
                 Name = "Show beds",
                 Default = true,
-                Tooltip = "Bed icons per team",
+                Tooltip = "Bed icons + translucent team base circle",
                 Function = function()
-                    syncHeaderButtons()
                     if root and updateBeds then updateBeds() end
                 end,
             })
-
             local show_terrain = handle:CreateToggle({
                 Name = "Show terrain",
                 Default = true,
                 Tooltip = "Top-down structures (applied when toggled)",
                 Function = function()
-                    syncHeaderButtons()
                     if root and refreshTerrain then refreshTerrain(true) end
                 end,
             })
-
             local show_counts
             show_counts = handle:CreateToggle({
                 Name = "Show gen counts",
                 Default = true,
-                Tooltip = "Stored diamonds/emeralds as xN under generators (iron excluded)",
+                Tooltip = "Stacked xN labels + generator countdown (iron generators hidden)",
                 Function = function()
-                    syncHeaderButtons()
                     if not root then return end
-                    if show_counts.Enabled and refreshGenCounts then refreshGenCounts() end
+                    if show_counts.Enabled and updateGenCountdowns then
+                        updateGenCountdowns()
+                    end
                     if drawGenIcons then drawGenIcons() end
                 end,
             })
+
+            -- ═══════════════════════════════════════════════════
+            -- 색 변환
+            -- ═══════════════════════════════════════════════════
+            local function darken(c, f)
+                return Color3.new(c.R * f, c.G * f, c.B * f)
+            end
+            local function deepen(c)
+                local h, s, v = c:ToHSV()
+                return Color3.fromHSV(h, math.min(1, s * 1.2 + 0.15), math.max(0.16, v * 0.58))
+            end
 
             -- ═══════════════════════════════════════════════════
             -- align 캐시
@@ -161,7 +171,6 @@ return function(deps)
                 local ok, g = pcall(function() return (getgenv and getgenv()) end)
                 return ok and g or nil
             end
-
             local function loadAlign()
                 local G = genvTab()
                 if G and type(G.__MM_ALIGN) == "table" and G.__MM_ALIGN.job == game.JobId then
@@ -169,14 +178,13 @@ return function(deps)
                 end
                 return nil
             end
-
             local function saveAlign(a)
                 local G = genvTab()
                 if G then pcall(function() G.__MM_ALIGN = a end) end
             end
 
             -- ═══════════════════════════════════════════════════
-            -- 좌표 변환 (뷰 회전 + 축소 반영)
+            -- 좌표 변환
             -- ═══════════════════════════════════════════════════
             local function toMap(x, z)
                 local a = align
@@ -189,7 +197,6 @@ return function(deps)
                 local k = a.k or 1
                 return 0.5 + (nx - 0.5) * k, 0.5 + (ny - 0.5) * k
             end
-
             local function rotDir(x, z)
                 local a = align
                 if not a then return x, z end
@@ -198,20 +205,13 @@ return function(deps)
                 return x * vct - z * vst, x * vst + z * vct
             end
 
-            local function dropKey(x, z, name)
-                for _, g in ipairs(gens) do
-                    if math.abs(x - g.pos.X) < 8 and math.abs(z - g.pos.Z) < 8 then
-                        return name .. "|G|" .. math.floor(g.pos.X + 0.5) .. "," .. math.floor(g.pos.Z + 0.5),
-                               g.pos.X, g.pos.Z
-                    end
-                end
-                return name .. "|" .. math.floor(x / 3 + 0.5) .. "," .. math.floor(z / 3 + 0.5), x, z
-            end
-
             local function colorFor(pl)
-                return bedColorByTeam[pl.Team] or teamColorsG[pl.Team] or Color3.new(1, 1, 1)
+                return bedColorByTeam[pl.Team] or teamColorsG[pl.Team] or Color3.fromRGB(235, 235, 235)
             end
 
+            -- ═══════════════════════════════════════════════════
+            -- 도형 헬퍼
+            -- ═══════════════════════════════════════════════════
             local function marker(color, wPx, hPx, shape, rotDeg, parent)
                 local f = Instance.new("Frame")
                 f.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -229,38 +229,238 @@ return function(deps)
                 return f
             end
 
-            local function place(f, sx, sy)
-                f.Position = UDim2.fromScale(sx, sy)
+            -- 다이아: 정마름모 / 에메랄드: 가로 유지 · 세로 눌린 마름모
+            local function shapeRhombus(kind, color, side, parent)
+                side = math.max(3, math.floor(side + 0.5))
+                local vis = side * math.sqrt(2)
+                local outer = Instance.new("Frame")
+                outer.AnchorPoint = Vector2.new(0.5, 0.5)
+                outer.BackgroundTransparency = 1
+                outer.BorderSizePixel = 0
+                if kind == "emerald" then
+                    outer.ClipsDescendants = true
+                    outer.Size = UDim2.fromOffset(
+                        math.floor(vis + 0.5),
+                        math.floor(vis * 0.68 + 0.5))
+                else
+                    outer.Size = UDim2.fromOffset(
+                        math.floor(vis + 0.5),
+                        math.floor(vis + 0.5))
+                end
+                local sq = Instance.new("Frame")
+                sq.AnchorPoint = Vector2.new(0.5, 0.5)
+                sq.Position = UDim2.fromScale(0.5, 0.5)
+                sq.Size = UDim2.fromOffset(side, side)
+                sq.Rotation = 45
+                sq.BackgroundColor3 = color
+                sq.BorderSizePixel = 0
+                sq.Parent = outer
+                outer.Parent = parent
+                return outer, sq
+            end
+
+            local function genIcon(kind, color, sx, sy)
+                local outer, sq = shapeRhombus(kind, color, GEN_SIDE, genLayer)
+                outer.Position = UDim2.fromScale(sx, sy)
+                outer.ZIndex = 4
+                sq.ZIndex = 4
+                local glow = Instance.new("UIStroke")
+                glow.Color = color
+                glow.Transparency = 0.5
+                glow.Thickness = 2.5
+                glow.Parent = sq
+                local innerSide = math.max(4, math.floor(GEN_SIDE * 0.46 + 0.5))
+                local inner = Instance.new("Frame")
+                inner.AnchorPoint = Vector2.new(0.5, 0.5)
+                inner.Position = UDim2.fromScale(0.5, 0.5)
+                inner.Size = UDim2.fromOffset(innerSide, innerSide)
+                inner.Rotation = 45
+                inner.BackgroundTransparency = 1
+                inner.ZIndex = 4
+                local line = Instance.new("UIStroke")
+                line.Color = Color3.new(1, 1, 1)
+                line.Transparency = 0.1
+                line.Thickness = 1.6
+                line.Parent = inner
+                inner.Parent = outer
+                return outer
+            end
+
+            local function dropIcon(kind, color, parent)
+                local outer, sq = shapeRhombus(kind, color, DROP_SIDE, parent)
+                outer.ZIndex = 6
+                sq.ZIndex = 6
+                local glow = Instance.new("UIStroke")
+                glow.Color = color
+                glow.Transparency = 0.45
+                glow.Thickness = 1.6
+                glow.Parent = sq
+                return outer
+            end
+
+            local function pillLabel(textColor, zIndex, parent)
+                local t = Instance.new("TextLabel")
+                t.AnchorPoint = Vector2.new(0.5, 0.5)
+                t.Size = UDim2.fromOffset(38, 15)
+                t.BackgroundColor3 = PILL_BG
+                t.BackgroundTransparency = 0.12
+                t.BorderSizePixel = 0
+                t.Font = Enum.Font.GothamBold
+                t.TextSize = 13
+                t.TextColor3 = textColor
+                t.TextStrokeTransparency = 1
+                t.Text = ""
+                t.Visible = false
+                t.ZIndex = zIndex
+                local c = Instance.new("UICorner")
+                c.CornerRadius = UDim.new(1, 0)
+                c.Parent = t
+                local s = Instance.new("UIStroke")
+                s.Color = textColor
+                s.Thickness = 1
+                s.Transparency = 0.3
+                s.Parent = t
+                t.Parent = parent
+                return t
+            end
+
+            -- ═══════════════════════════════════════════════════
+            -- 기지 원
+            -- ═══════════════════════════════════════════════════
+            local function baseCircle(color)
+                local f = Instance.new("Frame")
+                f.Name = "Base"
+                f.AnchorPoint = Vector2.new(0.5, 0.5)
+                f.BackgroundColor3 = color
+                f.BackgroundTransparency = BASE_R_TRANS
+                f.BorderSizePixel = 0
+                f.ZIndex = 2
+                local c = Instance.new("UICorner")
+                c.CornerRadius = UDim.new(1, 0)
+                c.Parent = f
+                local s = Instance.new("UIStroke")
+                s.Color = color
+                s.Thickness = 2
+                s.Transparency = 0.45
+                s.Parent = f
+                f.Parent = baseLayer
                 return f
             end
 
+            -- ═══════════════════════════════════════════════════
+            -- 침대 아이콘 (머리판 + 베개 + 담요)
+            -- ═══════════════════════════════════════════════════
+            local function bedIcon(color, sx, sy, deg)
+                local body = Instance.new("Frame")
+                body.AnchorPoint = Vector2.new(0.5, 0.5)
+                body.Size = UDim2.fromOffset(BED_W, BED_H)
+                body.Position = UDim2.fromScale(sx, sy)
+                body.BackgroundColor3 = color
+                body.Rotation = deg
+                body.BorderSizePixel = 0
+                body.ZIndex = 3
+                local corner = Instance.new("UICorner")
+                corner.CornerRadius = UDim.new(0, 4)
+                corner.Parent = body
+                local st = Instance.new("UIStroke")
+                st.Color = Color3.fromRGB(20, 20, 24)
+                st.Transparency = 0.15
+                st.Thickness = 1.4
+                st.Parent = body
+
+                local head = Instance.new("Frame")
+                head.Size = UDim2.new(1, 0, 0.20, 0)
+                head.Position = UDim2.fromScale(0, 0)
+                head.BackgroundColor3 = darken(color, 0.52)
+                head.BorderSizePixel = 0
+                head.ZIndex = 4
+                local hc = Instance.new("UICorner")
+                hc.CornerRadius = UDim.new(0, 4)
+                hc.Parent = head
+                head.Parent = body
+
+                local pillow = Instance.new("Frame")
+                pillow.AnchorPoint = Vector2.new(0.5, 0)
+                pillow.Size = UDim2.new(0.74, 0, 0.22, 0)
+                pillow.Position = UDim2.fromScale(0.5, 0.24)
+                pillow.BackgroundColor3 = Color3.fromRGB(250, 250, 252)
+                pillow.BackgroundTransparency = 0.1
+                pillow.BorderSizePixel = 0
+                pillow.ZIndex = 4
+                local pc = Instance.new("UICorner")
+                pc.CornerRadius = UDim.new(0, 3)
+                pc.Parent = pillow
+                pillow.Parent = body
+
+                local blanket = Instance.new("Frame")
+                blanket.AnchorPoint = Vector2.new(0.5, 1)
+                blanket.Size = UDim2.new(1, 0, 0.50, 0)
+                blanket.Position = UDim2.fromScale(0.5, 1)
+                blanket.BackgroundColor3 = darken(color, 0.80)
+                blanket.BorderSizePixel = 0
+                blanket.ZIndex = 4
+                local bc = Instance.new("UICorner")
+                bc.CornerRadius = UDim.new(0, 3)
+                bc.Parent = blanket
+
+                local fold = Instance.new("Frame")
+                fold.Size = UDim2.new(1, 0, 0, 1)
+                fold.Position = UDim2.fromScale(0, 0)
+                fold.BackgroundColor3 = Color3.new(1, 1, 1)
+                fold.BackgroundTransparency = 0.4
+                fold.BorderSizePixel = 0
+                fold.ZIndex = 5
+                fold.Parent = blanket
+
+                blanket.Parent = body
+                body.Parent = bedLayer
+                return body
+            end
+
+            -- ═══════════════════════════════════════════════════
+            -- 플레이어 마커
+            -- ═══════════════════════════════════════════════════
             local function ensureMark(pl)
                 local m = pmark[pl]
                 if m then return m end
                 local isMe = pl == Players.LocalPlayer
-                local ball = marker(colorFor(pl), isMe and 9 or 7, nil, "circle")
+                local size = isMe and CH_ME or CH_OTHER
+                local col  = colorFor(pl)
+                if isMe then col = deepen(col) end
+                local ball = marker(col, size, nil, "circle")
                 ball.ZIndex = 8
                 local s = Instance.new("UIStroke")
-                s.Color = isMe and Color3.new(1, 1, 1) or Color3.new(0, 0, 0)
-                s.Thickness = isMe and 1.6 or 1
+                s.Color = isMe and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(0, 0, 0)
+                s.Thickness = isMe and 2 or 1.2
+                s.Transparency = isMe and 0.1 or 0.35
                 s.Parent = ball
+
+                local vSize = isMe and 22 or 16
+                local barW  = isMe and 2.2 or 1.6
+                local barH  = isMe and 10 or 7
                 local v = Instance.new("Frame")
                 v.AnchorPoint = Vector2.new(0.5, 0.5)
-                v.Size = UDim2.fromOffset(14, 14)
+                v.Size = UDim2.fromOffset(vSize, vSize)
                 v.BackgroundTransparency = 1
                 v.ZIndex = 9
                 for _, cfg in ipairs({ { 45, 0.3 }, { -45, 0.7 } }) do
                     local bar = Instance.new("Frame")
                     bar.AnchorPoint = Vector2.new(0.5, 0.5)
-                    bar.Size = UDim2.fromOffset(2, 7)
+                    bar.Size = UDim2.fromOffset(barW, barH)
                     bar.Position = UDim2.fromScale(cfg[2], 0.42)
                     bar.Rotation = cfg[1]
-                    bar.BackgroundColor3 = Color3.new(1, 1, 1)
+                    bar.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
                     bar.BorderSizePixel = 0
+                    bar.ZIndex = 9
                     bar.Parent = v
                 end
                 v.Parent = canvas
-                m = { ball = ball, v = v, rot = 0, lastFx = 0, lastFz = -1 }
+
+                m = {
+                    ball = ball, v = v, rot = 0,
+                    lastFx = 0, lastFz = -1,
+                    rad = size * 0.5 + (isMe and 6 or 5),
+                }
                 pmark[pl] = m
                 return m
             end
@@ -282,7 +482,8 @@ return function(deps)
                         local d = desc[i]
                         if d:IsA("BasePart") and d.Transparency < 0.9 then
                             local s, p = d.Size, d.Position
-                            if s.X >= 2 and s.Z >= 2 and s.X <= 60 and s.Z <= 60 and p.Y > -50 and p.Y < 200 then
+                            if s.X >= 2 and s.Z >= 2 and s.X <= 60 and s.Z <= 60
+                            and p.Y > -50 and p.Y < 200 then
                                 local n = d.Name
                                 if n ~= "Bed" and n ~= "bed" then
                                     local mdl = d:FindFirstAncestorOfClass("Model")
@@ -428,17 +629,15 @@ return function(deps)
                     if not gen:IsA("BasePart") then return end
                     local kind, owner = getGenResource(gen)
                     list[#list + 1] = {
-                        part        = gen,
-                        pos         = gen.Position,
-                        kind        = kind or "?",
-                        owner       = owner,
-                        level       = gen:GetAttribute("GeneratorLevel") or 0,
-                        confidence  = kind and "id" or nil,
-                        countdown   = nil,
-                        stored      = 0,
-                        labelStored = nil,
-                        labelCd     = nil,
-                        icon        = nil,
+                        part       = gen,
+                        pos        = gen.Position,
+                        kind       = kind or "?",
+                        owner      = owner,
+                        level      = gen:GetAttribute("GeneratorLevel") or 0,
+                        confidence = kind and "id" or nil,
+                        countdown  = nil,
+                        labelCd    = nil,
+                        icon       = nil,
                     }
                 end
                 for _, v in ipairs(CollectionService:GetTagged("Generator")) do process(v) end
@@ -446,36 +645,6 @@ return function(deps)
                     for _, v in ipairs(extra) do process(v) end
                 end
                 return list
-            end
-
-            function refreshGenCounts()
-                local tagList = CollectionService:GetTagged("ItemDrop")
-                local positions = {}
-                local n = 0
-                for i = 1, #tagList do
-                    local v = tagList[i]
-                    if v:IsA("BasePart") and v.Parent then
-                        local amt = v:GetAttribute("Amount")
-                        n = n + 1
-                        positions[n] = { pos = v.Position, amt = (type(amt) == "number" and amt) or 1 }
-                    end
-                end
-                for i = 1, #gens do
-                    local g = gens[i]
-                    if g.kind == "iron" then
-                        g.stored = 0
-                    else
-                        local total = 0
-                        for j = 1, n do
-                            local p = positions[j]
-                            local off = p.pos - g.pos
-                            if Vector2.new(off.X, off.Z).Magnitude <= 6 and off.Y >= -12 and off.Y <= 4 then
-                                total = total + p.amt
-                            end
-                        end
-                        g.stored = total
-                    end
-                end
             end
 
             local genTimers = setmetatable({}, { __mode = "k" })
@@ -504,6 +673,12 @@ return function(deps)
                 return sec and math.ceil(sec)
             end
 
+            function updateGenCountdowns()
+                for i = 1, #gens do
+                    gens[i].countdown = getGenCountdown(gens[i])
+                end
+            end
+
             local function inferGenKindsFallback(gs, teamCount)
                 local expectE = 2
                 local expectD = math.max(4, teamCount)
@@ -529,10 +704,18 @@ return function(deps)
                 table.sort(ranked, function(a, b) return a.d < b.d end)
                 local idx = 1
                 for _ = 1, needE do
-                    if ranked[idx] then ranked[idx].g.kind = "emerald"; ranked[idx].g.confidence = "fallback"; idx = idx + 1 end
+                    if ranked[idx] then
+                        ranked[idx].g.kind = "emerald"
+                        ranked[idx].g.confidence = "fallback"
+                        idx = idx + 1
+                    end
                 end
                 for _ = 1, needD do
-                    if ranked[idx] then ranked[idx].g.kind = "diamond"; ranked[idx].g.confidence = "fallback"; idx = idx + 1 end
+                    if ranked[idx] then
+                        ranked[idx].g.kind = "diamond"
+                        ranked[idx].g.confidence = "fallback"
+                        idx = idx + 1
+                    end
                 end
                 for i = idx, #ranked do
                     ranked[i].g.kind = "iron"
@@ -540,81 +723,11 @@ return function(deps)
                 end
             end
 
-            -- ═══════════════════════════════════════════════════
-            -- 아이콘
-            -- ═══════════════════════════════════════════════════
-            local function genIcon(color, sx, sy)
-                local outer = Instance.new("Frame")
-                outer.AnchorPoint = Vector2.new(0.5, 0.5)
-                outer.Size = UDim2.fromOffset(13, 13)
-                outer.Position = UDim2.fromScale(sx, sy)
-                outer.BackgroundColor3 = color
-                outer.Rotation = 45
-                outer.BorderSizePixel = 0
-                outer.ZIndex = 3
-                local glow = Instance.new("UIStroke")
-                glow.Color = color; glow.Transparency = 0.55; glow.Thickness = 2
-                glow.Parent = outer
-                local inner = Instance.new("Frame")
-                inner.AnchorPoint = Vector2.new(0.5, 0.5)
-                inner.Size = UDim2.fromOffset(7, 7)
-                inner.Position = UDim2.fromScale(0.5, 0.5)
-                inner.BackgroundTransparency = 1
-                local line = Instance.new("UIStroke")
-                line.Color = Color3.new(1, 1, 1); line.Transparency = 0.15; line.Thickness = 1.4
-                line.Parent = inner
-                inner.Parent = outer
-                outer.Parent = genLayer
-                return outer
-            end
-
-            local function genLabel(sx, sy, color, anchorY, yOff)
-                local t = Instance.new("TextLabel")
-                t.AnchorPoint = Vector2.new(0.5, anchorY)
-                t.Position = UDim2.new(sx, 0, sy, yOff)
-                t.Size = UDim2.fromOffset(30, 10)
-                t.BackgroundTransparency = 1
-                t.Font = Enum.Font.SourceSansBold
-                t.TextSize = 10
-                t.TextColor3 = color
-                t.TextStrokeColor3 = Color3.new(0, 0, 0)
-                t.TextStrokeTransparency = 0.3
-                t.Text = ""
-                t.Visible = false
-                t.ZIndex = 5
-                t.Parent = genLayer
-                return t
-            end
-
-            local function bedIcon(color, sx, sy, deg)
-                local body = Instance.new("Frame")
-                body.AnchorPoint = Vector2.new(0.5, 0.5)
-                body.Size = UDim2.fromOffset(15, 20)
-                body.Position = UDim2.fromScale(sx, sy)
-                body.BackgroundColor3 = color
-                body.Rotation = deg
-                body.BorderSizePixel = 0
-                body.ZIndex = 2
-                local corner = Instance.new("UICorner"); corner.CornerRadius = UDim.new(0, 4); corner.Parent = body
-                local st = Instance.new("UIStroke")
-                st.Color = Color3.new(1, 1, 1); st.Transparency = 0.45; st.Thickness = 1.4
-                st.Parent = body
-                local pillow = Instance.new("Frame")
-                pillow.AnchorPoint = Vector2.new(0.5, 0.5)
-                pillow.Size = UDim2.new(0.72, 0, 0.22, 0)
-                pillow.Position = UDim2.fromScale(0.5, 0.2)
-                pillow.BackgroundColor3 = color:Lerp(Color3.new(1, 1, 1), 0.45)
-                pillow.BorderSizePixel = 0
-                local pc = Instance.new("UICorner"); pc.CornerRadius = UDim.new(0, 2); pc.Parent = pillow
-                pillow.Parent = body
-                body.Parent = bedLayer
-                return body
-            end
-
             local function clearGenLayer()
                 if not genLayer then return end
-                for _, ch in ipairs(genLayer:GetChildren()) do
-                    pcall(function() ch:Destroy() end)
+                local ch = genLayer:GetChildren()
+                for i = 1, #ch do
+                    pcall(function() ch[i]:Destroy() end)
                 end
             end
 
@@ -624,30 +737,25 @@ return function(deps)
                 local showC = show_counts.Enabled
                 for i = 1, #gens do
                     local g = gens[i]
-                    local sx, sy = toMap(g.pos.X, g.pos.Z)
-                    local color
-                    if g.kind == "diamond" then
-                        color = COL_DIA
-                        g.icon = genIcon(COL_DIA, sx, sy)
-                    elseif g.kind == "emerald" then
-                        color = COL_EME
-                        g.icon = genIcon(COL_EME, sx, sy)
-                    elseif g.kind == "iron" then
-                        color = COL_IRON
-                        g.icon = genIcon(COL_IRON, sx, sy)
+                    if g.kind == "iron" then
+                        g.icon = nil
+                        g.labelCd = nil
                     else
-                        color = Color3.fromRGB(150, 150, 150)
-                        g.icon = place(marker(color, 8, nil, "diamond", nil, genLayer), sx, sy)
-                    end
-                    if showC then
-                        if g.kind == "iron" then
-                            g.labelStored = nil
+                        local sx, sy = toMap(g.pos.X, g.pos.Z)
+                        local color = COL_UNK
+                        if g.kind == "diamond" then color = COL_DIA
+                        elseif g.kind == "emerald" then color = COL_EME end
+                        g.icon = genIcon(g.kind, color, sx, sy)
+                        if showC then
+                            g.labelCd = pillLabel(COL_CD, 5, genLayer)
+                            if g.countdown and g.countdown > 0 then
+                                g.labelCd.Text = tostring(g.countdown) .. "s"
+                                g.labelCd.Position = UDim2.new(sx, 0, sy, -20)
+                                g.labelCd.Visible = true
+                            end
                         else
-                            g.labelStored = genLabel(sx, sy, color, 0, 7)
+                            g.labelCd = nil
                         end
-                        g.labelCd = genLabel(sx, sy, TEXT_DIM, 1, -7)
-                    else
-                        g.labelStored, g.labelCd = nil, nil
                     end
                 end
                 updateGenLabels()
@@ -656,18 +764,10 @@ return function(deps)
             function updateGenLabels()
                 for i = 1, #gens do
                     local g = gens[i]
-                    local ls = g.labelStored
-                    if ls and ls.Parent then
-                        if g.kind ~= "iron" and g.stored and g.stored >= 1 then
-                            local txt = "x" .. tostring(math.floor(g.stored))
-                            if ls.Text ~= txt then ls.Text = txt end
-                            if not ls.Visible then ls.Visible = true end
-                        elseif ls.Visible then
-                            ls.Visible = false
-                        end
-                    end
                     local lc = g.labelCd
                     if lc and lc.Parent then
+                        local sx, sy = toMap(g.pos.X, g.pos.Z)
+                        lc.Position = UDim2.new(sx, 0, sy, -20)
                         if g.countdown and g.countdown > 0 then
                             local txt = tostring(g.countdown) .. "s"
                             if lc.Text ~= txt then lc.Text = txt end
@@ -679,8 +779,7 @@ return function(deps)
                 end
             end
 
-            -- 팀 이름 → 색 (원본 위치 유지 — 철 회색은 의도된 동작)
-            local teamColorsG_byName = {}
+            local teamColorsG_byName = {}   -- (원본 위치 유지 — 의도된 동작)
 
             -- ═══════════════════════════════════════════════════
             -- 회전 레이아웃
@@ -690,13 +789,25 @@ return function(deps)
                 if not a or not canvas then return end
                 applyTerrainView()
 
+                local absX = math.max(canvas.AbsoluteSize.X, 1)
+                local absY = math.max(canvas.AbsoluteSize.Y, 1)
+                local k    = a.k or 1
+                local brx  = (BASE_R_STUDS / (2 * a.span)) * k * absX
+                local bry  = (BASE_R_STUDS / (2 * a.span)) * k * absY
+
                 for i = 1, #bedMarks do
                     local bm = bedMarks[i]
-                    if bm.body and bm.body.Parent and bm.pos and bm.look then
+                    if bm.pos and bm.look then
                         local sx, sy = toMap(bm.pos.X, bm.pos.Z)
-                        bm.body.Position = UDim2.fromScale(sx, sy)
-                        local rx, rz = rotDir(bm.look.X, bm.look.Z)
-                        bm.body.Rotation = math.deg(math.atan2(rx, -rz))
+                        if bm.base and bm.base.Parent then
+                            bm.base.Position = UDim2.fromScale(sx, sy)
+                            bm.base.Size = UDim2.fromOffset(brx * 2, bry * 2)
+                        end
+                        if bm.body and bm.body.Parent then
+                            bm.body.Position = UDim2.fromScale(sx, sy)
+                            local rx, rz = rotDir(bm.look.X, bm.look.Z)
+                            bm.body.Rotation = math.deg(math.atan2(rx, -rz))
+                        end
                     end
                 end
 
@@ -706,20 +817,17 @@ return function(deps)
                     if g.icon and g.icon.Parent then
                         g.icon.Position = UDim2.fromScale(sx, sy)
                     end
-                    if g.labelStored and g.labelStored.Parent then
-                        g.labelStored.Position = UDim2.new(sx, 0, sy, 7)
-                    end
                     if g.labelCd and g.labelCd.Parent then
-                        g.labelCd.Position = UDim2.new(sx, 0, sy, -7)
+                        g.labelCd.Position = UDim2.new(sx, 0, sy, -20)
                     end
                 end
 
                 for _, e in pairs(dropFrames) do
-                    if e.dot and e.dot.Parent and e.x then
+                    if e.icon and e.icon.Parent then
                         local sx, sy = toMap(e.x, e.z)
-                        e.dot.Position = UDim2.fromScale(sx, sy)
+                        e.icon.Position = UDim2.fromScale(sx, sy)
                         if e.lbl and e.lbl.Parent then
-                            e.lbl.Position = UDim2.fromScale(sx, sy)
+                            e.lbl.Position = UDim2.new(sx, 0, sy, 14)
                         end
                     end
                 end
@@ -735,7 +843,6 @@ return function(deps)
                 local a = align
                 if not a then return end
                 local rotating = (rotate_map and rotate_map.Enabled) and true or false
-
                 local target = a.theta or 0
                 if rotating then
                     local cam = workspace.CurrentCamera
@@ -747,10 +854,8 @@ return function(deps)
                         end
                     end
                 end
-
                 local cur = a.phi
                 if cur == nil then cur = target end
-
                 local diff = ((target - cur + math.pi) % (math.pi * 2)) - math.pi
                 local nextphi
                 if math.abs(diff) < 0.0015 then
@@ -759,15 +864,20 @@ return function(deps)
                     local alpha = 1 - math.exp(-TURN_RATE * dt)
                     nextphi = cur + diff * alpha
                 end
-
-                local newK = rotating and MAP_K or 1
-                local changed = (cur ~= nextphi) or (a.k ~= newK)
-
+                local wantK = rotating and MAP_K or 1
+                local curK = a.k
+                if curK == nil then curK = wantK end
+                local nextK
+                if math.abs(curK - wantK) < 0.003 then
+                    nextK = wantK
+                else
+                    nextK = curK + (wantK - curK) * (1 - math.exp(-K_RATE * dt))
+                end
+                local changed = (cur ~= nextphi) or (curK ~= nextK)
                 a.phi = nextphi
                 a.vct = math.cos(nextphi)
                 a.vst = math.sin(nextphi)
-                a.k = newK
-
+                a.k = nextK
                 if changed then layoutWorld() end
             end
 
@@ -777,106 +887,118 @@ return function(deps)
             local dropQueued       = false
             local terrainQueued    = false
             local bedRescanQueued  = false
-            local genRefreshQueued = false
 
-            function queueGenRefresh()
-                if genRefreshQueued then return end
-                genRefreshQueued = true
-                task.delay(0.05, function()
-                    genRefreshQueued = false
+            function queueDropRefresh()
+                if dropQueued then return end
+                dropQueued = true
+                task.delay(DROP_DEB, function()
+                    dropQueued = false
                     if not gui or not gui.Parent then return end
-                    if not show_counts.Enabled then return end
-                    pcall(refreshGenCounts)
-                    for i = 1, #gens do
-                        gens[i].countdown = getGenCountdown(gens[i])
-                    end
+                    pcall(updateDrops)
                     pcall(updateGenLabels)
                 end)
             end
 
             function updateDrops(force)
                 if not dropLayer or not gui or not gui.Parent then return end
-
-                local function purge()
+                local function purgeAll()
                     for k, e in pairs(dropFrames) do
-                        if e.dot then pcall(function() e.dot:Destroy() end) end
+                        if e.icon then pcall(function() e.icon:Destroy() end) end
                         if e.lbl then pcall(function() e.lbl:Destroy() end) end
                         dropFrames[k] = nil
                     end
                 end
-
-                if not show_resources.Enabled then purge() return end
-
-                local folder = workspace:FindFirstChild("ItemDrops")
-                if not folder then purge() return end
-
-                local groups, order = {}, {}
-                for _, d in ipairs(folder:GetChildren()) do
-                    if d:IsA("BasePart") and d.Position.Y < 50000
-                    and (d.Name == "diamond" or d.Name == "emerald") then
-                        local key, gx, gz = dropKey(d.Position.X, d.Position.Z, d.Name)
-                        if not groups[key] then
-                            groups[key] = { name = d.Name, x = gx, z = gz, n = 0, key = key }
-                            order[#order + 1] = groups[key]
-                        end
-                        groups[key].n = groups[key].n + 1
-                    end
+                if not show_resources.Enabled then
+                    purgeAll()
+                    return
                 end
 
-                local seen = {}
-                for i = 1, #order do
-                    local gr = order[i]
-                    seen[gr.key] = true
-                    local sx, sy = toMap(gr.x, gr.z)
-                    local color = gr.name == "diamond" and COL_DIA or COL_EME
-                    local e = dropFrames[gr.key]
-                    if not e then
-                        local dot = marker(color, 5, 5, "diamond", nil, dropLayer)
-                        e = { dot = dot, n = 0, lbl = nil, x = gr.x, z = gr.z }
-                        dropFrames[gr.key] = e
-                    end
-                    e.x, e.z = gr.x, gr.z
-                    e.dot.Position = UDim2.fromScale(sx, sy)
-                    if gr.n >= 2 then
-                        if not e.lbl or not e.lbl.Parent then
-                            local t = Instance.new("TextLabel")
-                            t.AnchorPoint = Vector2.new(0.5, 0.5)
-                            t.Size = UDim2.fromOffset(26, 12)
-                            t.BackgroundTransparency = 1
-                            t.Font = Enum.Font.SourceSansBold
-                            t.TextSize = 11
-                            t.TextColor3 = Color3.new(1, 1, 1)
-                            t.TextStrokeTransparency = 0.4
-                            t.ZIndex = 4
-                            t.Parent = dropLayer
-                            e.lbl = t
+                local seenPart, buckets, order = {}, {}, {}
+                local function addDrop(inst)
+                    if not inst then return end
+                    local part = inst
+                    if not part:IsA("BasePart") then
+                        if part:IsA("Model") then
+                            part = part.PrimaryPart or part:FindFirstChildWhichIsA("BasePart")
+                        else
+                            part = nil
                         end
-                        e.lbl.Position = UDim2.fromScale(sx, sy)
-                        local txt = "x" .. gr.n
+                    end
+                    if not part or not part.Parent then return end
+                    if seenPart[part] then return end
+                    seenPart[part] = true
+
+                    local nlow = part.Name:lower()
+                    local kind
+                    if nlow:find("diamond", 1, true) then kind = "diamond"
+                    elseif nlow:find("emerald", 1, true) then kind = "emerald" end
+                    if not kind then return end
+
+                    local p = part.Position
+                    if p.Y > 50000 or p.Y < -100 then return end
+                    local amt = part:GetAttribute("Amount")
+                    if type(amt) ~= "number" or amt < 1 then amt = 1 end
+
+                    local key = kind .. "|"
+                        .. math.floor(p.X / DROP_CELL) .. ","
+                        .. math.floor(p.Z / DROP_CELL)
+                    local b = buckets[key]
+                    if not b then
+                        b = { kind = kind, key = key, n = 0, sx = 0, sz = 0, c = 0 }
+                        buckets[key] = b
+                        order[#order + 1] = b
+                    end
+                    b.n = b.n + amt
+                    b.sx = b.sx + p.X
+                    b.sz = b.sz + p.Z
+                    b.c = b.c + 1
+                end
+
+                local folder = workspace:FindFirstChild("ItemDrops")
+                if folder then
+                    local ch = folder:GetChildren()
+                    for i = 1, #ch do addDrop(ch[i]) end
+                end
+                local okT, tagged = pcall(function()
+                    return CollectionService:GetTagged("ItemDrop")
+                end)
+                if okT and type(tagged) == "table" then
+                    for i = 1, #tagged do addDrop(tagged[i]) end
+                end
+
+                local alive = {}
+                for i = 1, #order do
+                    local b = order[i]
+                    local wx, wz = b.sx / b.c, b.sz / b.c
+                    alive[b.key] = true
+                    local color = (b.kind == "diamond") and COL_DIA or COL_EME
+                    local e = dropFrames[b.key]
+                    if not e then
+                        e = { icon = dropIcon(b.kind, color, dropLayer), lbl = nil, x = wx, z = wz }
+                        dropFrames[b.key] = e
+                    end
+                    e.x, e.z = wx, wz
+                    local sx, sy = toMap(wx, wz)
+                    e.icon.Position = UDim2.fromScale(sx, sy)
+                    if b.n >= 2 then
+                        if not e.lbl or not e.lbl.Parent then
+                            e.lbl = pillLabel(color, 7, dropLayer)
+                        end
+                        e.lbl.Position = UDim2.new(sx, 0, sy, 14)
+                        local txt = "x" .. tostring(math.floor(b.n))
                         if e.lbl.Text ~= txt then e.lbl.Text = txt end
                         if not e.lbl.Visible then e.lbl.Visible = true end
                     elseif e.lbl and e.lbl.Visible then
                         e.lbl.Visible = false
                     end
                 end
-
                 for k, e in pairs(dropFrames) do
-                    if not seen[k] then
-                        if e.dot then pcall(function() e.dot:Destroy() end) end
+                    if not alive[k] then
+                        if e.icon then pcall(function() e.icon:Destroy() end) end
                         if e.lbl then pcall(function() e.lbl:Destroy() end) end
                         dropFrames[k] = nil
                     end
                 end
-            end
-
-            local function queueDropUpdate()
-                if dropQueued then return end
-                dropQueued = true
-                task.delay(DROP_DEB, function()
-                    dropQueued = false
-                    if not gui or not gui.Parent then return end
-                    updateDrops()
-                end)
             end
 
             local function queueTerrainRefresh()
@@ -894,7 +1016,10 @@ return function(deps)
                 local beds = {}
                 for _, d in ipairs(workspace:GetDescendants()) do
                     if d:IsA("BasePart") and d.Name == "Bed" and d.Parent and d.Parent.Name == "bed" then
-                        beds[#beds + 1] = { part = d, pos = d.Position, color = d.Color, look = d.CFrame.LookVector }
+                        beds[#beds + 1] = {
+                            part = d, pos = d.Position,
+                            color = d.Color, look = d.CFrame.LookVector,
+                        }
                     end
                 end
                 return beds
@@ -927,6 +1052,29 @@ return function(deps)
                 end
             end
 
+            local function buildBedMarks(beds)
+                for i = 1, #bedMarks do
+                    local bm = bedMarks[i]
+                    if bm.body then pcall(function() bm.body:Destroy() end) end
+                    if bm.base then pcall(function() bm.base:Destroy() end) end
+                end
+                bedMarks = {}
+                if not align then return end
+                for _, b in ipairs(beds) do
+                    local sx, sy = toMap(b.pos.X, b.pos.Z)
+                    local rx, rz = rotDir(b.look.X, b.look.Z)
+                    local deg = math.deg(math.atan2(rx, -rz))
+                    bedMarks[#bedMarks + 1] = {
+                        part = b.part,
+                        body = bedIcon(b.color, sx, sy, deg),
+                        base = baseCircle(b.color),
+                        pos  = b.pos,
+                        look = b.look,
+                    }
+                end
+                layoutWorld()
+            end
+
             local function queueBedRescan()
                 if bedRescanQueued then return end
                 bedRescanQueued = true
@@ -940,21 +1088,7 @@ return function(deps)
                     for _, b in ipairs(beds) do
                         if b.team then bedColorByTeam[b.team] = b.color end
                     end
-                    for i = 1, #bedMarks do
-                        pcall(function() bedMarks[i].body:Destroy() end)
-                    end
-                    bedMarks = {}
-                    for _, b in ipairs(beds) do
-                        local sx, sy = toMap(b.pos.X, b.pos.Z)
-                        local rx, rz = rotDir(b.look.X, b.look.Z)
-                        local deg = math.deg(math.atan2(rx, -rz))
-                        bedMarks[#bedMarks + 1] = {
-                            part = b.part,
-                            body = bedIcon(b.color, sx, sy, deg),
-                            pos  = b.pos,
-                            look = b.look,
-                        }
-                    end
+                    buildBedMarks(beds)
                 end)
             end
 
@@ -964,9 +1098,11 @@ return function(deps)
                     local bm = bedMarks[i]
                     local alive = bm.part and bm.part:IsDescendantOf(workspace)
                     if bm.body then bm.body.Visible = alive and show_beds.Enabled end
+                    if bm.base then bm.base.Visible = alive and show_beds.Enabled end
                     if not alive then
                         dead = true
                         if bm.body then pcall(function() bm.body:Destroy() end) end
+                        if bm.base then pcall(function() bm.base:Destroy() end) end
                         table.remove(bedMarks, i)
                     end
                 end
@@ -986,7 +1122,10 @@ return function(deps)
                         local d = desc[i]
                         if d:IsA("BasePart") then
                             if d.Name == "Bed" and d.Parent and d.Parent.Name == "bed" then
-                                beds[#beds + 1] = { part = d, pos = d.Position, color = d.Color, look = d.CFrame.LookVector }
+                                beds[#beds + 1] = {
+                                    part = d, pos = d.Position,
+                                    color = d.Color, look = d.CFrame.LookVector,
+                                }
                             elseif d.Name == "GeneratorAdornee" then
                                 genParts[#genParts + 1] = d
                             end
@@ -1005,15 +1144,14 @@ return function(deps)
             -- ═══════════════════════════════════════════════════
             local function on_render()
                 if not root or not root.Parent or not align then return end
-
                 local now = os.clock()
                 local dt = now - lastClock
                 lastClock = now
                 if dt < 0 then dt = 0 elseif dt > 0.25 then dt = 0.25 end
                 updateViewRotation(dt)
 
-                local absX = math.max(root.AbsoluteSize.X, 1)
-                local absY = math.max(root.AbsoluteSize.Y, 1)
+                local absX = math.max(canvas.AbsoluteSize.X, 1)
+                local absY = math.max(canvas.AbsoluteSize.Y, 1)
 
                 for _, pl in ipairs(Players:GetPlayers()) do
                     local m = pmark[pl]
@@ -1029,7 +1167,6 @@ return function(deps)
                         local sx, sy = toMap(hrp.Position.X, hrp.Position.Z)
                         m.ball.Position = UDim2.fromScale(sx, sy)
                         m.ball.Visible = true
-
                         local v = hrp.AssemblyLinearVelocity
                         local vx, vz = v.X, v.Z
                         local fx, fz
@@ -1045,13 +1182,16 @@ return function(deps)
                                 fx, fz = 0, -1
                             end
                         end
-                        local px, py = fx * absX, fz * absY
-                        local len = math.sqrt(px * px + py * py)
+                        local dx, dy = fx * absX, fz * absY
+                        local len = math.sqrt(dx * dx + dy * dy)
                         if len > 1e-3 then
-                            local target = math.deg(math.atan2(px, -py))
+                            local target = math.deg(math.atan2(dx, -dy))
                             local d = ((target - m.rot + 540) % 360) - 180
-                            m.rot = m.rot + d * 0.35
-                            m.v.Position = UDim2.fromScale(sx + 14 * fx / len, sy + 14 * fz / len)
+                            local vA = 1 - math.exp(-25 * dt)
+                            m.rot = m.rot + d * vA
+                            local offX = m.rad * dx / len / absX
+                            local offY = m.rad * dy / len / absY
+                            m.v.Position = UDim2.fromScale(sx + offX, sy + offY)
                             m.v.Rotation = m.rot
                             m.v.Visible = true
                         end
@@ -1094,16 +1234,20 @@ return function(deps)
                 gui.Parent = pg
 
                 root = Instance.new("Frame")
-                root.Size = UDim2.fromOffset(260, 260)
-                root.Position = UDim2.new(0.72, 0, 0.12, 0)
+                root.Size = UDim2.fromOffset(ROOT_SIZE, ROOT_SIZE)
+                root.Position = UDim2.new(0.72, 0, 0.10, 0)
                 root.BackgroundColor3 = MAIN
                 root.BackgroundTransparency = 0.08
                 root.BorderSizePixel = 0
                 root.Active = true
                 root.Parent = gui
-                local rc = Instance.new("UICorner"); rc.CornerRadius = UDim.new(0, 5); rc.Parent = root
+                local rc = Instance.new("UICorner")
+                rc.CornerRadius = UDim.new(0, 5)
+                rc.Parent = root
                 local rs = Instance.new("UIStroke")
-                rs.Color = STROKE_COL; rs.Thickness = 1; rs.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+                rs.Color = STROKE_COL
+                rs.Thickness = 1
+                rs.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
                 rs.Parent = root
 
                 local header = Instance.new("Frame")
@@ -1112,33 +1256,34 @@ return function(deps)
                 header.BorderSizePixel = 0
                 header.Active = true
                 header.Parent = root
-                local hc = Instance.new("UICorner"); hc.CornerRadius = UDim.new(0, 5); hc.Parent = header
+                local hc = Instance.new("UICorner")
+                hc.CornerRadius = UDim.new(0, 5)
+                hc.Parent = header
                 local hfix = Instance.new("Frame")
                 hfix.Size = UDim2.new(1, 0, 0, 5)
                 hfix.Position = UDim2.new(0, 0, 1, -5)
                 hfix.BackgroundColor3 = MAIN_DARK
                 hfix.BorderSizePixel = 0
                 hfix.Parent = header
-
                 local accentBar = Instance.new("Frame")
                 accentBar.Size = UDim2.fromOffset(2, 14)
                 accentBar.Position = UDim2.fromOffset(8, 7)
                 accentBar.BackgroundColor3 = GUI_ACCENT
                 accentBar.BorderSizePixel = 0
                 accentBar.Parent = header
-                local abc = Instance.new("UICorner"); abc.CornerRadius = UDim.new(1, 0); abc.Parent = accentBar
-
+                local abc = Instance.new("UICorner")
+                abc.CornerRadius = UDim.new(1, 0)
+                abc.Parent = accentBar
                 local titleLabel = Instance.new("TextLabel")
-                titleLabel.Size = UDim2.new(1, -160, 1, 0)
+                titleLabel.Size = UDim2.new(1, -24, 1, 0)
                 titleLabel.Position = UDim2.fromOffset(18, 0)
                 titleLabel.BackgroundTransparency = 1
                 titleLabel.Text = "Minimap"
                 titleLabel.TextXAlignment = Enum.TextXAlignment.Left
                 titleLabel.TextColor3 = TEXT
-                titleLabel.TextSize = 13
+                titleLabel.TextSize = 14
                 titleLabel.Font = Enum.Font.GothamSemibold
                 titleLabel.Parent = header
-
                 local divider = Instance.new("Frame")
                 divider.Size = UDim2.new(1, 0, 0, 1)
                 divider.Position = UDim2.new(0, 0, 1, -1)
@@ -1171,68 +1316,34 @@ return function(deps)
                 terrainLayer.ZIndex = 1
                 terrainLayer.Parent = canvas
 
-                bedLayer  = makeLayer(2)
-                genLayer  = makeLayer(3)
-                dropLayer = makeLayer(4)
+                baseLayer = makeLayer(2)
+                bedLayer  = makeLayer(3)
+                genLayer  = makeLayer(4)
+                dropLayer = makeLayer(5)
                 hudLayer  = makeLayer(10)
 
                 local northDot = Instance.new("Frame")
                 northDot.Name = "NorthDot"
                 northDot.AnchorPoint = Vector2.new(0.5, 0.5)
-                northDot.Size = UDim2.fromOffset(4, 4)
+                northDot.Size = UDim2.fromOffset(5, 5)
                 northDot.BackgroundColor3 = GUI_ACCENT
                 northDot.BorderSizePixel = 0
-                northDot.ZIndex = 8
+                northDot.ZIndex = 10
                 northDot.Parent = hudLayer
-                local ndc = Instance.new("UICorner"); ndc.CornerRadius = UDim.new(1, 0); ndc.Parent = northDot
-
-                headerBtnList = {}
-                local function makeHeaderToggle(offsetRight, label, ref)
-                    local btn = Instance.new("TextButton")
-                    btn.Size = UDim2.fromOffset(20, 20)
-                    btn.Position = UDim2.new(1, offsetRight, 0, 4)
-                    btn.BackgroundColor3 = MAIN_LIGHT
-                    btn.BackgroundTransparency = 0.5
-                    btn.BorderSizePixel = 0
-                    btn.Text = label
-                    btn.TextColor3 = ref.Enabled and GUI_ACCENT or TEXT_DIM
-                    btn.TextSize = 9
-                    btn.Font = Enum.Font.GothamBold
-                    btn.AutoButtonColor = false
-                    btn.ZIndex = 6
-                    btn.Parent = header
-                    local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(0, 3); bc.Parent = btn
-                    btn.MouseEnter:Connect(function()
-                        btn.BackgroundTransparency = 0.2
-                        if not ref.Enabled then btn.TextColor3 = TEXT end
-                    end)
-                    btn.MouseLeave:Connect(function()
-                        btn.BackgroundTransparency = 0.5
-                        btn.TextColor3 = ref.Enabled and GUI_ACCENT or TEXT_DIM
-                    end)
-                    btn.MouseButton1Click:Connect(function()
-                        ref.Enabled = not ref.Enabled
-                        if type(ref.Function) == "function" then
-                            pcall(ref.Function)
-                        end
-                        syncHeaderButtons()
-                    end)
-                    headerBtnList[#headerBtnList + 1] = { btn = btn, ref = ref }
-                    return btn
-                end
-
-                makeHeaderToggle(-26,  "T", show_terrain)
-                makeHeaderToggle(-50,  "B", show_beds)
-                makeHeaderToggle(-74,  "R", show_resources)
-                makeHeaderToggle(-98,  "P", show_players)
-                makeHeaderToggle(-122, "C", show_counts)
+                local ndc = Instance.new("UICorner")
+                ndc.CornerRadius = UDim.new(1, 0)
+                ndc.Parent = northDot
 
                 local edgeHandles = {}
                 local function makeHandle(edge, size, pos)
                     local b = Instance.new("TextButton")
-                    b.Size = size; b.Position = pos
-                    b.BackgroundTransparency = 1; b.BorderSizePixel = 0
-                    b.Text = ""; b.AutoButtonColor = false; b.ZIndex = 20
+                    b.Size = size
+                    b.Position = pos
+                    b.BackgroundTransparency = 1
+                    b.BorderSizePixel = 0
+                    b.Text = ""
+                    b.AutoButtonColor = false
+                    b.ZIndex = 20
                     b.Parent = root
                     edgeHandles[edge] = b
                 end
@@ -1240,25 +1351,31 @@ return function(deps)
                 makeHandle("r",  UDim2.new(0, 6, 1, 0),   UDim2.new(1, -6, 0, 0))
                 makeHandle("t",  UDim2.new(1, 0, 0, 6),   UDim2.new(0, 0, 0, 0))
                 makeHandle("b",  UDim2.new(1, 0, 0, 6),   UDim2.new(0, 0, 1, -6))
-                makeHandle("tl", UDim2.new(0, 10, 0, 10), UDim2.new(0, 0, 0, 0))
-                makeHandle("tr", UDim2.new(0, 10, 0, 10), UDim2.new(1, -10, 0, 0))
-                makeHandle("bl", UDim2.new(0, 10, 0, 10), UDim2.new(0, 0, 1, -10))
-                makeHandle("br", UDim2.new(0, 10, 0, 10), UDim2.new(1, -10, 1, -10))
+                makeHandle("tl", UDim2.new(0, 12, 0, 12), UDim2.new(0, 0, 0, 0))
+                makeHandle("tr", UDim2.new(0, 12, 0, 12), UDim2.new(1, -12, 0, 0))
+                makeHandle("bl", UDim2.new(0, 12, 0, 12), UDim2.new(0, 0, 1, -12))
+                makeHandle("br", UDim2.new(0, 12, 0, 12), UDim2.new(1, -12, 1, -12))
 
                 local grip = Instance.new("TextButton")
-                grip.Size = UDim2.fromOffset(14, 14)
-                grip.Position = UDim2.new(1, -16, 1, -16)
-                grip.BackgroundTransparency = 1; grip.BorderSizePixel = 0
-                grip.Text = ""; grip.AutoButtonColor = false; grip.ZIndex = 21
+                grip.Size = UDim2.fromOffset(16, 16)
+                grip.Position = UDim2.new(1, -18, 1, -18)
+                grip.BackgroundTransparency = 1
+                grip.BorderSizePixel = 0
+                grip.Text = ""
+                grip.AutoButtonColor = false
+                grip.ZIndex = 21
                 grip.Parent = root
                 for dx = 0, 1 do
                     for dy = 0, 1 do
                         local dot = Instance.new("Frame")
                         dot.Size = UDim2.fromOffset(2, 2)
-                        dot.Position = UDim2.fromOffset(3 + dx * 5, 3 + dy * 5)
+                        dot.Position = UDim2.fromOffset(4 + dx * 6, 4 + dy * 6)
                         dot.BackgroundColor3 = TEXT_DIM
-                        dot.BorderSizePixel = 0; dot.ZIndex = 21
-                        local dc = Instance.new("UICorner"); dc.CornerRadius = UDim.new(1, 0); dc.Parent = dot
+                        dot.BorderSizePixel = 0
+                        dot.ZIndex = 21
+                        local dc = Instance.new("UICorner")
+                        dc.CornerRadius = UDim.new(1, 0)
+                        dc.Parent = dot
                         dot.Parent = grip
                     end
                 end
@@ -1276,29 +1393,13 @@ return function(deps)
                     rsSize = root.AbsoluteSize
                 end
 
-                local function isOverHeaderButton(pos)
-                    for i = 1, #headerBtnList do
-                        local b = headerBtnList[i].btn
-                        if b and b.Parent then
-                            local ap, as = b.AbsolutePosition, b.AbsoluteSize
-                            if pos.X >= ap.X and pos.X <= ap.X + as.X
-                            and pos.Y >= ap.Y and pos.Y <= ap.Y + as.Y then
-                                return true
-                            end
-                        end
-                    end
-                    return false
-                end
-
                 conns[#conns + 1] = header.InputBegan:Connect(function(input)
                     if input.UserInputType == Enum.UserInputType.MouseButton1
                     or input.UserInputType == Enum.UserInputType.Touch then
-                        if isOverHeaderButton(input.Position) then return end
                         resizeEdge = nil
                         dragging, dragStart, dragPos = true, input.Position, root.Position
                     end
                 end)
-
                 for edge, b in pairs(edgeHandles) do
                     conns[#conns + 1] = b.InputBegan:Connect(function(input)
                         if input.UserInputType == Enum.UserInputType.MouseButton1
@@ -1307,14 +1408,12 @@ return function(deps)
                         end
                     end)
                 end
-
                 conns[#conns + 1] = grip.InputBegan:Connect(function(input)
                     if input.UserInputType == Enum.UserInputType.MouseButton1
                     or input.UserInputType == Enum.UserInputType.Touch then
                         beginResize("br", input.Position)
                     end
                 end)
-
                 conns[#conns + 1] = UserInputService.InputChanged:Connect(function(input)
                     if input.UserInputType ~= Enum.UserInputType.MouseMovement
                     and input.UserInputType ~= Enum.UserInputType.Touch then return end
@@ -1335,14 +1434,19 @@ return function(deps)
                         if e:find("l") then w = rsSize.X - dx; x = rsAbs.X + dx end
                         if e:find("b") then h = rsSize.Y + dy end
                         if e:find("t") then h = rsSize.Y - dy; y = rsAbs.Y + dy end
-                        if w < MIN_SIZE then if e:find("l") then x = x - (MIN_SIZE - w) end w = MIN_SIZE end
-                        if h < MIN_SIZE then if e:find("t") then y = y - (MIN_SIZE - h) end h = MIN_SIZE end
+                        if w < MIN_SIZE then
+                            if e:find("l") then x = x - (MIN_SIZE - w) end
+                            w = MIN_SIZE
+                        end
+                        if h < MIN_SIZE then
+                            if e:find("t") then y = y - (MIN_SIZE - h) end
+                            h = MIN_SIZE
+                        end
                         root.Position = UDim2.fromOffset(x, y)
                         root.Size = UDim2.fromOffset(w, h)
                         clampRoot()
                     end
                 end)
-
                 conns[#conns + 1] = UserInputService.InputEnded:Connect(function(input)
                     if input.UserInputType == Enum.UserInputType.MouseButton1
                     or input.UserInputType == Enum.UserInputType.Touch then
@@ -1351,7 +1455,10 @@ return function(deps)
                     end
                 end)
 
-                syncHeaderButtons()
+                conns[#conns + 1] = canvas:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+                    if layoutWorld then layoutWorld() end
+                end)
+
                 return true
             end
 
@@ -1361,11 +1468,10 @@ return function(deps)
             local function hookDropFolder(folder)
                 if not folder or currentDropFolder == folder then return end
                 currentDropFolder = folder
-                conns[#conns + 1] = folder.ChildAdded:Connect(queueDropUpdate)
-                conns[#conns + 1] = folder.ChildRemoved:Connect(queueDropUpdate)
-                queueDropUpdate()
+                conns[#conns + 1] = folder.ChildAdded:Connect(queueDropRefresh)
+                conns[#conns + 1] = folder.ChildRemoved:Connect(queueDropRefresh)
+                queueDropRefresh()
             end
-
             local function hookBlocksFolder(folder)
                 if not folder or currentBlocksFolder == folder then return end
                 currentBlocksFolder = folder
@@ -1383,7 +1489,7 @@ return function(deps)
                 table.clear(conns)
                 if gui then pcall(function() gui:Destroy() end) end
                 gui, root, canvas = nil, nil, nil
-                terrainLayer, bedLayer, genLayer, dropLayer, hudLayer = nil, nil, nil, nil, nil
+                terrainLayer, baseLayer, bedLayer, genLayer, dropLayer, hudLayer = nil, nil, nil, nil, nil, nil
                 pmark, bedMarks, dropFrames, terrainFrames = {}, {}, {}, {}
                 table.clear(cellY)
                 terrainDirty = true
@@ -1391,8 +1497,6 @@ return function(deps)
                 dropQueued = false
                 terrainQueued = false
                 bedRescanQueued = false
-                genRefreshQueued = false
-                headerBtnList = {}
                 currentDropFolder = nil
                 currentBlocksFolder = nil
             end
@@ -1404,11 +1508,10 @@ return function(deps)
                 teardown()
                 if not isRetry then retries = 0 end
                 lastClock = os.clock()
-                local job = buildGen
 
+                local job = buildGen
                 scanWorldAsync(job, function(beds, gs)
                     if job ~= buildGen then return end
-
                     if #beds == 0 then
                         if retries < MAX_RETRIES then
                             retries = retries + 1
@@ -1422,8 +1525,8 @@ return function(deps)
                         end
                         return
                     end
-
                     retries = 0
+
                     gens = gs
 
                     local teamColors = {}
@@ -1449,11 +1552,13 @@ return function(deps)
                         minz, maxz = math.min(minz, b.pos.Z), math.max(maxz, b.pos.Z)
                     end
                     for _, g in ipairs(gens) do
-                        minx, maxx = math.min(minx, g.pos.X), math.max(maxx, g.pos.X)
-                        minz, maxz = math.min(minz, g.pos.Z), math.max(maxz, g.pos.Z)
+                        if g.kind ~= "iron" then
+                            minx, maxx = math.min(minx, g.pos.X), math.max(maxx, g.pos.X)
+                            minz, maxz = math.min(minz, g.pos.Z), math.max(maxz, g.pos.Z)
+                        end
                     end
-                    local cx, cz = (minx + maxx) / 2, (minz + maxz) / 2
 
+                    local cx, cz = (minx + maxx) / 2, (minz + maxz) / 2
                     local theta
                     if myBed then
                         theta = math.atan2(myBed.pos.X - cx, myBed.pos.Z - cz)
@@ -1476,7 +1581,7 @@ return function(deps)
                         cx = cx, cz = cz, span = 1,
                         phi = nil,
                         vct = math.cos(theta), vst = math.sin(theta),
-                        k = 1,
+                        k = (rotate_map and rotate_map.Enabled) and MAP_K or 1,
                     }
 
                     local a = align
@@ -1486,32 +1591,20 @@ return function(deps)
                         if ex > a.span then a.span = ex end
                     end
                     for _, b in ipairs(beds) do acc(b.pos.X, b.pos.Z) end
-                    for _, g in ipairs(gens) do acc(g.pos.X, g.pos.Z) end
+                    for _, g in ipairs(gens) do
+                        if g.kind ~= "iron" then acc(g.pos.X, g.pos.Z) end
+                    end
                     a.span = a.span + 20
 
                     inferGenKindsFallback(gens, teamCount)
-                    refreshGenCounts()
-                    for i = 1, #gens do
-                        gens[i].countdown = getGenCountdown(gens[i])
-                    end
+                    updateGenCountdowns()
 
                     if job ~= buildGen then return end
                     if not buildGui() then return end
 
                     updateViewRotation(0.016)
-
                     drawGenIcons()
-                    for _, b in ipairs(beds) do
-                        local sx, sy = toMap(b.pos.X, b.pos.Z)
-                        local rx, rz = rotDir(b.look.X, b.look.Z)
-                        local deg = math.deg(math.atan2(rx, -rz))
-                        bedMarks[#bedMarks + 1] = {
-                            part = b.part,
-                            body = bedIcon(b.color, sx, sy, deg),
-                            pos  = b.pos,
-                            look = b.look,
-                        }
-                    end
+                    buildBedMarks(beds)
                     updateBeds()
                     updateDrops(true)
                     layoutWorld()
@@ -1529,14 +1622,12 @@ return function(deps)
                         if ch.Name == "ItemDrops" then hookDropFolder(ch) end
                         if ch.Name == "Blocks" then hookBlocksFolder(ch) end
                     end)
-
                     conns[#conns + 1] = workspace.DescendantAdded:Connect(function(inst)
                         if job ~= buildGen then return end
                         if inst:IsA("BasePart") and inst.Name == "Bed" then
                             queueBedRescan()
                         end
                     end)
-
                     conns[#conns + 1] = Players.PlayerRemoving:Connect(function(pl)
                         local m = pmark[pl]
                         if m then
@@ -1545,10 +1636,11 @@ return function(deps)
                             pcall(function() m.v:Destroy() end)
                         end
                     end)
-
                     pcall(function()
-                        conns[#conns + 1] = CollectionService:GetInstanceAddedSignal("ItemDrop"):Connect(queueGenRefresh)
-                        conns[#conns + 1] = CollectionService:GetInstanceRemovedSignal("ItemDrop"):Connect(queueGenRefresh)
+                        conns[#conns + 1] = CollectionService:GetInstanceAddedSignal("ItemDrop")
+                            :Connect(queueDropRefresh)
+                        conns[#conns + 1] = CollectionService:GetInstanceRemovedSignal("ItemDrop")
+                            :Connect(queueDropRefresh)
                     end)
 
                     if Profiler and Profiler.measure then
@@ -1569,7 +1661,9 @@ return function(deps)
                             if job ~= buildGen then break end
                             pcall(updateBeds)
                             for pl, m in pairs(pmark) do
-                                pcall(function() m.ball.BackgroundColor3 = colorFor(pl) end)
+                                local c = colorFor(pl)
+                                if pl == Players.LocalPlayer then c = deepen(c) end
+                                pcall(function() m.ball.BackgroundColor3 = c end)
                             end
                         end
                     end)
@@ -1578,11 +1672,9 @@ return function(deps)
                         while job == buildGen and gui and gui.Parent do
                             task.wait(COUNT_HZ)
                             if job ~= buildGen then break end
+                            if show_resources.Enabled then pcall(updateDrops) end
                             if show_counts.Enabled then
-                                pcall(refreshGenCounts)
-                                for i = 1, #gens do
-                                    gens[i].countdown = getGenCountdown(gens[i])
-                                end
+                                updateGenCountdowns()
                                 pcall(updateGenLabels)
                             end
                         end
