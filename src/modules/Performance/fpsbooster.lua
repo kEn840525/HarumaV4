@@ -1,7 +1,21 @@
 --!nocheck
 return function(deps)
-    local helpers, profiler, env, services, notify, config, store, wallcheck,
-          entity, remotes, hotbar, prediction, draw, guidraw, icons, core = ...
+    local helpers    = deps.helpers
+    local profiler   = deps.profiler
+    local env        = deps.env
+    local services   = deps.services
+    local notify     = deps.notify
+    local config     = deps.config
+    local store      = deps.store
+    local wallcheck  = deps.wallcheck
+    local entity     = deps.entity
+    local remotes    = deps.remotes
+    local hotbar     = deps.hotbar
+    local prediction = deps.prediction
+    local draw       = deps.draw
+    local guidraw    = deps.guidraw
+    local icons      = deps.icons
+    local core       = deps.core
 
     local module_fpsbooster = (function()
         return function(Advance: any, handle: ModuleHandle): ((enabled: boolean) -> ())?
