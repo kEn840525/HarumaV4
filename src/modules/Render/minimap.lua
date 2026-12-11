@@ -27,7 +27,7 @@ return function(deps)
             local Profiler         = profiler
 
             -- ═══════════════════════════════════════════════════
-            -- 색
+            -- 상수 / 색
             -- ═══════════════════════════════════════════════════
             local MAIN       = Color3.fromRGB(26, 25, 26)
             local MAIN_LIGHT = Color3.fromRGB(38, 37, 38)
@@ -44,11 +44,12 @@ return function(deps)
             local TERR_C     = Color3.fromRGB(60, 64, 74)
             local MIN_SIZE   = 140
             local MAX_RETRIES= 3
-            -- 회전 시 모서리 잘림 방지용 축소율
-            local MAP_K      = 1 / math.sqrt(2)
-            local TURN_RATE  = 14
-            local COUNT_HZ   = 0.25
-            local DROP_DEB   = 0.06
+
+            local MAP_K      = 1 / math.sqrt(2)   -- 회전 시 모서리 잘림 방지 축소율
+            local TURN_RATE  = 14                 -- 회전 스무딩(클수록 빠름)
+            local COUNT_HZ   = 0.25               -- 제너 카운트 갱신 주기(초)
+            local DROP_DEB   = 0.06               -- 드롭 점 갱신 디바운스
+            local RING_R     = 0.44               -- 나침반 점 반지름(고정)
 
             -- ═══════════════════════════════════════════════════
             -- 상태
@@ -60,7 +61,6 @@ return function(deps)
             local bedMarks       = {}
             local dropFrames     = {}
             local terrainFrames  = {}
-            local dropSig        = ""
             local gens           = {}
             local align          = nil
             local teamColorsG    = {}
@@ -71,8 +71,7 @@ return function(deps)
             local terrainBusy    = false
             local buildGen       = 0
             local retries        = 0
-            local refreshQueued  = false
-            local currentDropFolder = nil
+            local currentDropFolder   = nil
             local currentBlocksFolder = nil
             local lastClock      = os.clock()
 
@@ -80,7 +79,7 @@ return function(deps)
             -- 전방 선언
             -- ═══════════════════════════════════════════════════
             local updateDrops, updateBeds, refreshTerrain, drawGenIcons, updateGenLabels
-            local refreshGenCounts, getGenCountdown, countStoredFor, queueRefresh
+            local refreshGenCounts, getGenCountdown
             local layoutWorld, applyTerrainView, updateViewRotation, queueGenRefresh
 
             local headerBtnList = {}
@@ -336,14 +335,14 @@ return function(deps)
                 terrainDirty = false
             end
 
-            -- 지형 레이어는 회전/축소되는 컨테이너
             function applyTerrainView()
                 if not terrainLayer then return end
                 local a = align
                 if not a then return end
                 local k = a.k or 1
-                terrainLayer.Size = UDim2.fromScale(k, k)
+                terrainLayer.AnchorPoint = Vector2.new(0.5, 0.5)
                 terrainLayer.Position = UDim2.fromScale(0.5, 0.5)
+                terrainLayer.Size = UDim2.fromScale(k, k)
                 local rel = (a.phi or a.theta or 0) - (a.theta or 0)
                 terrainLayer.Rotation = math.deg(rel)
             end
@@ -414,14 +413,10 @@ return function(deps)
             local function getGenResource(gen)
                 local id = gen:GetAttribute("Id")
                 if type(id) ~= "string" or #id == 0 then return nil, nil end
-                local d = id:match("^(diamond)_")
-                if d then return "diamond", nil end
-                local e = id:match("^(emerald)_")
-                if e then return "emerald", nil end
+                if id:match("^(diamond)_") then return "diamond", nil end
+                if id:match("^(emerald)_") then return "emerald", nil end
                 local owner = id:match("^(.-)_generator$")
-                if owner then
-                    return "iron", owner
-                end
+                if owner then return "iron", owner end
                 return nil, nil
             end
 
@@ -453,28 +448,16 @@ return function(deps)
                 return list
             end
 
-            function countStoredFor(gen)
-                local total = 0
-                for _, v in ipairs(CollectionService:GetTagged("ItemDrop")) do
-                    if v:IsA("BasePart") and v.Parent then
-                        local off = v.Position - gen.pos
-                        if Vector2.new(off.X, off.Z).Magnitude <= 6 and off.Y >= -12 and off.Y <= 4 then
-                            local amt = v:GetAttribute("Amount")
-                            total = total + ((type(amt) == "number" and amt) or 1)
-                        end
-                    end
-                end
-                return total
-            end
-
             function refreshGenCounts()
                 local tagList = CollectionService:GetTagged("ItemDrop")
                 local positions = {}
+                local n = 0
                 for i = 1, #tagList do
                     local v = tagList[i]
                     if v:IsA("BasePart") and v.Parent then
                         local amt = v:GetAttribute("Amount")
-                        positions[i] = { pos = v.Position, amt = (type(amt) == "number" and amt) or 1 }
+                        n = n + 1
+                        positions[n] = { pos = v.Position, amt = (type(amt) == "number" and amt) or 1 }
                     end
                 end
                 for i = 1, #gens do
@@ -483,13 +466,11 @@ return function(deps)
                         g.stored = 0
                     else
                         local total = 0
-                        for j = 1, #positions do
+                        for j = 1, n do
                             local p = positions[j]
-                            if p then
-                                local off = p.pos - g.pos
-                                if Vector2.new(off.X, off.Z).Magnitude <= 6 and off.Y >= -12 and off.Y <= 4 then
-                                    total = total + p.amt
-                                end
+                            local off = p.pos - g.pos
+                            if Vector2.new(off.X, off.Z).Magnitude <= 6 and off.Y >= -12 and off.Y <= 4 then
+                                total = total + p.amt
                             end
                         end
                         g.stored = total
@@ -652,8 +633,8 @@ return function(deps)
                         color = COL_EME
                         g.icon = genIcon(COL_EME, sx, sy)
                     elseif g.kind == "iron" then
-                        color = (g.owner and teamColorsG_byName and teamColorsG_byName[g.owner]) or COL_IRON
-                        g.icon = genIcon(color, sx, sy)
+                        color = COL_IRON
+                        g.icon = genIcon(COL_IRON, sx, sy)
                     else
                         color = Color3.fromRGB(150, 150, 150)
                         g.icon = place(marker(color, 8, nil, "diamond", nil, genLayer), sx, sy)
@@ -698,14 +679,8 @@ return function(deps)
                 end
             end
 
-            -- 팀 이름 → 색 매핑 (원본 위치 유지 — 철 회색 의도)
+            -- 팀 이름 → 색 (원본 위치 유지 — 철 회색은 의도된 동작)
             local teamColorsG_byName = {}
-            local function rebuildTeamColorMap()
-                teamColorsG_byName = {}
-                for t, c in pairs(teamColorsG) do
-                    teamColorsG_byName[t.Name:lower()] = c
-                end
-            end
 
             -- ═══════════════════════════════════════════════════
             -- 회전 레이아웃
@@ -714,15 +689,17 @@ return function(deps)
                 local a = align
                 if not a or not canvas then return end
                 applyTerrainView()
+
                 for i = 1, #bedMarks do
                     local bm = bedMarks[i]
-                    if bm.body and bm.pos and bm.look then
+                    if bm.body and bm.body.Parent and bm.pos and bm.look then
                         local sx, sy = toMap(bm.pos.X, bm.pos.Z)
                         bm.body.Position = UDim2.fromScale(sx, sy)
                         local rx, rz = rotDir(bm.look.X, bm.look.Z)
                         bm.body.Rotation = math.deg(math.atan2(rx, -rz))
                     end
                 end
+
                 for i = 1, #gens do
                     local g = gens[i]
                     local sx, sy = toMap(g.pos.X, g.pos.Z)
@@ -736,26 +713,30 @@ return function(deps)
                         g.labelCd.Position = UDim2.new(sx, 0, sy, -7)
                     end
                 end
+
                 for _, e in pairs(dropFrames) do
-                    if e.dot and e.x then
+                    if e.dot and e.dot.Parent and e.x then
                         local sx, sy = toMap(e.x, e.z)
                         e.dot.Position = UDim2.fromScale(sx, sy)
-                        if e.lbl then e.lbl.Position = UDim2.fromScale(sx, sy) end
+                        if e.lbl and e.lbl.Parent then
+                            e.lbl.Position = UDim2.fromScale(sx, sy)
+                        end
                     end
                 end
+
                 local nd = hudLayer and hudLayer:FindFirstChild("NorthDot")
                 if nd then
                     local nx, nz = rotDir(0, -1)
-                    local rr = 0.46 * (a.k or 1)
-                    nd.Position = UDim2.fromScale(0.5 + nx * rr, 0.5 + nz * rr)
+                    nd.Position = UDim2.fromScale(0.5 + nx * RING_R, 0.5 + nz * RING_R)
                 end
             end
 
             function updateViewRotation(dt)
                 local a = align
-                if not a or not a.theta then return end
-                local rotating = rotate_map and rotate_map.Enabled
-                local target = a.theta
+                if not a then return end
+                local rotating = (rotate_map and rotate_map.Enabled) and true or false
+
+                local target = a.theta or 0
                 if rotating then
                     local cam = workspace.CurrentCamera
                     local look = cam and cam.CFrame.LookVector
@@ -766,8 +747,10 @@ return function(deps)
                         end
                     end
                 end
+
                 local cur = a.phi
                 if cur == nil then cur = target end
+
                 local diff = ((target - cur + math.pi) % (math.pi * 2)) - math.pi
                 local nextphi
                 if math.abs(diff) < 0.0015 then
@@ -776,21 +759,24 @@ return function(deps)
                     local alpha = 1 - math.exp(-TURN_RATE * dt)
                     nextphi = cur + diff * alpha
                 end
+
                 local newK = rotating and MAP_K or 1
-                local changed = (a.phi ~= nextphi) or (a.k ~= newK)
+                local changed = (cur ~= nextphi) or (a.k ~= newK)
+
                 a.phi = nextphi
                 a.vct = math.cos(nextphi)
                 a.vst = math.sin(nextphi)
                 a.k = newK
+
                 if changed then layoutWorld() end
             end
 
             -- ═══════════════════════════════════════════════════
             -- 드롭 / 베드
             -- ═══════════════════════════════════════════════════
-            local dropQueued    = false
-            local terrainQueued = false
-            local bedRescanQueued = false
+            local dropQueued       = false
+            local terrainQueued    = false
+            local bedRescanQueued  = false
             local genRefreshQueued = false
 
             function queueGenRefresh()
@@ -801,30 +787,29 @@ return function(deps)
                     if not gui or not gui.Parent then return end
                     if not show_counts.Enabled then return end
                     pcall(refreshGenCounts)
+                    for i = 1, #gens do
+                        gens[i].countdown = getGenCountdown(gens[i])
+                    end
                     pcall(updateGenLabels)
                 end)
             end
 
             function updateDrops(force)
                 if not dropLayer or not gui or not gui.Parent then return end
-                if not show_resources.Enabled then
+
+                local function purge()
                     for k, e in pairs(dropFrames) do
                         if e.dot then pcall(function() e.dot:Destroy() end) end
                         if e.lbl then pcall(function() e.lbl:Destroy() end) end
                         dropFrames[k] = nil
                     end
-                    dropSig = ""
-                    return
                 end
+
+                if not show_resources.Enabled then purge() return end
+
                 local folder = workspace:FindFirstChild("ItemDrops")
-                if not folder then
-                    for k, e in pairs(dropFrames) do
-                        if e.dot then pcall(function() e.dot:Destroy() end) end
-                        if e.lbl then pcall(function() e.lbl:Destroy() end) end
-                        dropFrames[k] = nil
-                    end
-                    return
-                end
+                if not folder then purge() return end
+
                 local groups, order = {}, {}
                 for _, d in ipairs(folder:GetChildren()) do
                     if d:IsA("BasePart") and d.Position.Y < 50000
@@ -837,6 +822,7 @@ return function(deps)
                         groups[key].n = groups[key].n + 1
                     end
                 end
+
                 local seen = {}
                 for i = 1, #order do
                     local gr = order[i]
@@ -852,7 +838,7 @@ return function(deps)
                     e.x, e.z = gr.x, gr.z
                     e.dot.Position = UDim2.fromScale(sx, sy)
                     if gr.n >= 2 then
-                        if not e.lbl then
+                        if not e.lbl or not e.lbl.Parent then
                             local t = Instance.new("TextLabel")
                             t.AnchorPoint = Vector2.new(0.5, 0.5)
                             t.Size = UDim2.fromOffset(26, 12)
@@ -873,6 +859,7 @@ return function(deps)
                         e.lbl.Visible = false
                     end
                 end
+
                 for k, e in pairs(dropFrames) do
                     if not seen[k] then
                         if e.dot then pcall(function() e.dot:Destroy() end) end
@@ -1018,6 +1005,7 @@ return function(deps)
             -- ═══════════════════════════════════════════════════
             local function on_render()
                 if not root or not root.Parent or not align then return end
+
                 local now = os.clock()
                 local dt = now - lastClock
                 lastClock = now
@@ -1026,6 +1014,7 @@ return function(deps)
 
                 local absX = math.max(root.AbsoluteSize.X, 1)
                 local absY = math.max(root.AbsoluteSize.Y, 1)
+
                 for _, pl in ipairs(Players:GetPlayers()) do
                     local m = pmark[pl]
                     local hrp = nil
@@ -1040,6 +1029,7 @@ return function(deps)
                         local sx, sy = toMap(hrp.Position.X, hrp.Position.Z)
                         m.ball.Position = UDim2.fromScale(sx, sy)
                         m.ball.Visible = true
+
                         local v = hrp.AssemblyLinearVelocity
                         local vx, vz = v.X, v.Z
                         local fx, fz
@@ -1172,7 +1162,6 @@ return function(deps)
                     return f
                 end
 
-                -- 지형 레이어는 회전/축소 대상이라 중앙 정렬
                 terrainLayer = Instance.new("Frame")
                 terrainLayer.Name = "Terrain"
                 terrainLayer.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -1182,10 +1171,10 @@ return function(deps)
                 terrainLayer.ZIndex = 1
                 terrainLayer.Parent = canvas
 
-                bedLayer     = makeLayer(2)
-                genLayer     = makeLayer(3)
-                dropLayer    = makeLayer(4)
-                hudLayer     = makeLayer(10)
+                bedLayer  = makeLayer(2)
+                genLayer  = makeLayer(3)
+                dropLayer = makeLayer(4)
+                hudLayer  = makeLayer(10)
 
                 local northDot = Instance.new("Frame")
                 northDot.Name = "NorthDot"
@@ -1395,10 +1384,8 @@ return function(deps)
                 if gui then pcall(function() gui:Destroy() end) end
                 gui, root, canvas = nil, nil, nil
                 terrainLayer, bedLayer, genLayer, dropLayer, hudLayer = nil, nil, nil, nil, nil
-                table.clear(pmark); table.clear(bedMarks)
-                table.clear(dropFrames); table.clear(terrainFrames); table.clear(cellY)
                 pmark, bedMarks, dropFrames, terrainFrames = {}, {}, {}, {}
-                dropSig = ""
+                table.clear(cellY)
                 terrainDirty = true
                 terrainBusy = false
                 dropQueued = false
@@ -1446,7 +1433,6 @@ return function(deps)
                         teamCount = teamCount + 1
                     end
                     teamColorsG = teamColors
-                    rebuildTeamColorMap()
                     assignBedTeams(beds, teamColors)
 
                     local myTeam = Players.LocalPlayer.Team
@@ -1512,7 +1498,6 @@ return function(deps)
                     if job ~= buildGen then return end
                     if not buildGui() then return end
 
-                    -- 뷰 회전 즉시 확정 (첫 프레임 튐 방지)
                     updateViewRotation(0.016)
 
                     drawGenIcons()
@@ -1561,7 +1546,6 @@ return function(deps)
                         end
                     end)
 
-                    -- 드롭 태그 신호 → 즉시 카운트 갱신
                     pcall(function()
                         conns[#conns + 1] = CollectionService:GetInstanceAddedSignal("ItemDrop"):Connect(queueGenRefresh)
                         conns[#conns + 1] = CollectionService:GetInstanceRemovedSignal("ItemDrop"):Connect(queueGenRefresh)
